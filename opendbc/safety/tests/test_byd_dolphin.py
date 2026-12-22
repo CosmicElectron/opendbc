@@ -52,6 +52,19 @@ class TestBydDolphinNotMeasured(unittest.TestCase):
             msg = libsafety_py.make_CANPacket(addr, bus, dat)
             self.assertFalse(self.safety.safety_tx_hook(msg), (flags, controls_allowed, bus, hex(addr)))
 
+  def test_one_missing_constant_is_enough(self):
+    # steer straight ahead, the display, cancel
+    messages = ((test_byd.STEERING_MODULE_ADAS, b"\x00\x00\x20\x00\x00\xff\x0f\x00"), (test_byd.LKAS_HUD_ADAS, b"\x00" * 8),
+                (test_byd.PCM_BUTTONS, b"\x00\x00\x08\x00\x00\x00\x00\x00"))
+    for missing in range(6):
+      self._init(DOLPHIN_PARAM)
+      self.safety.byd_dolphin_pretend_measured(missing)
+      self.safety.set_controls_allowed(True)
+      self.safety.set_cruise_engaged_prev(True)
+      for addr, dat in messages:
+        with self.subTest(missing=missing, addr=hex(addr)):
+          self.assertEqual(missing == 0, self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, 0, dat)))
+
   @unittest.skipIf(SAFETY_PLATFORM_PARAMS["BYD_DOLPHIN"].measured, "the Dolphin has been measured")
   def test_the_car_is_left_alone(self):
     self._init(DOLPHIN_PARAM)
@@ -72,14 +85,14 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
 
   def setUp(self):
     super().setUp()
-    self.safety.byd_dolphin_pretend_measured()
+    self.safety.byd_dolphin_pretend_measured(0)
     CP = CarInterface.get_non_essential_params(CAR.BYD_DOLPHIN)
     CP.steerRatio = PRETEND_STEER_RATIO
     self.VM = VehicleModel(CP)
 
   def _reset_safety_hooks(self):
     super()._reset_safety_hooks()
-    self.safety.byd_dolphin_pretend_measured()
+    self.safety.byd_dolphin_pretend_measured(0)
 
   def _wheels_msg(self, *raw):
     return self.packer.make_can_msg_safety("WHEELSPEED_CLEAN", self.MAIN_BUS, {f"WHEELSPEED_{w}": v for w, v in zip(WHEELS, raw, strict=True)})
@@ -115,7 +128,7 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
   def test_long_param_is_ignored(self):
     self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | BydSafetyFlags.LONG_CONTROL)
     self.safety.init_tests()
-    self.safety.byd_dolphin_pretend_measured()
+    self.safety.byd_dolphin_pretend_measured(0)
     self.assertFalse(self.safety.safety_a.setup.byd_longitudinal)
     self.test_long_msgs_blocked_without_long()
 

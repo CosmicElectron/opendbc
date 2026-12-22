@@ -19,15 +19,17 @@
 #define BYD_DOLPHIN_WHEELSPEED_TO_KPH 0.0f
 #define BYD_DOLPHIN_MAX_ANGLE 0             // 0.1 deg
 #define BYD_DOLPHIN_MAX_DRIVER_TORQUE 0     // same unit as BYD_DRIVER_TORQUE_DISENGAGE
-#define BYD_DOLPHIN_MEASURED ((BYD_DOLPHIN_STEER_RATIO > 0.0f) && (BYD_DOLPHIN_SLIP_FACTOR < 0.0f) && \
-                              (BYD_DOLPHIN_WHEELSPEED_TO_KPH > 0.0f) && (BYD_DOLPHIN_MAX_ANGLE > 0) && \
-                              (BYD_DOLPHIN_MAX_DRIVER_TORQUE > 0))
 
 #define BYD_DOLPHIN_MAX_ANGLE_STEP 50       // 5 deg per 20 ms, mirrored in values.py as MAX_ANGLE_RATE
 
 #define BYD_OP_STEER_TIMEOUT_US 200000U
 #define BYD_OP_HUD_TIMEOUT_US 2000000U
 #define BYD_OP_HUD_CEILING_US 2700000U
+
+static bool byd_dolphin_measured(const SafetySetup *setup) {
+  return (setup->byd_steer_params->steer_ratio > 0.0f) && (setup->byd_steer_params->slip_factor < 0.0f) &&
+         (setup->byd_wheelspeed_to_kph > 0.0f) && (setup->byd_steer_limits->max_angle != 0) && (setup->byd_max_driver_torque != 0);
+}
 
 // Stock LKS reclaims EPS after OP stops sending 0x1E2 (including STEER_REQ=0).
 static bool byd_stock_lat_allowed(void) {
@@ -378,7 +380,7 @@ static safety_config byd_init(uint16_t param) {
     safety_setup.byd_steer_params = &BYD_STEERING_PARAMS_DOLPHIN;
     safety_setup.byd_steer_limits = &BYD_STEERING_LIMITS_DOLPHIN;
     safety_setup.byd_long_limits = &BYD_LONG_LIMITS_ZERO;
-    safety_setup.byd_platform_known = BYD_DOLPHIN_MEASURED;
+    safety_setup.byd_platform_known = byd_dolphin_measured(&safety_setup);
   } else {
     static const AngleSteeringParams BYD_STEERING_PARAMS_ZERO = { 0 };
     static const AngleSteeringLimits BYD_STEERING_LIMITS_ZERO = { 0 };

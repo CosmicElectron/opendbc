@@ -207,6 +207,8 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
         for bit in range(len(dat) * 8):
           wrong = bytearray(dat)
           wrong[bit // 8] ^= 1 << (bit % 8)
+          self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)  # or the counter would be noticed first
+          self.safety.init_tests()
           self.safety.set_controls_allowed(True)
           self.assertFalse(self._rx(common.make_msg(self.MAIN_BUS, STEER_MODULE_2, dat=bytes(wrong))), bit)
           self.assertFalse(self.safety.get_controls_allowed())

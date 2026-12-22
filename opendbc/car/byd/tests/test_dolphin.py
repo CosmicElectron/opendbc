@@ -75,7 +75,7 @@ class TestDolphin(unittest.TestCase):
     self.safety = libsafety_py.libsafety
     self.assertEqual(0, self.safety.set_safety_hooks(structs.CarParams.SafetyModel.byd, self.CP.safetyConfigs[0].safetyParam))
     self.safety.init_tests()
-    self.safety.byd_dolphin_pretend_measured()
+    self.safety.byd_dolphin_pretend_measured(0)
 
     self.frame = 0
     self.speed = 0.  # m/s
@@ -119,7 +119,7 @@ class TestDolphin(unittest.TestCase):
     steer = None
     for addr, dat, bus in self.CI.apply(CC.as_reader(), now)[1]:
       self.assertEqual(0, bus)
-      self.assertIn(addr, (STEERING_MODULE_ADAS, LKAS_HUD_ADAS, PCM_BUTTONS))
+      self.assertTrue(addr in (STEERING_MODULE_ADAS, LKAS_HUD_ADAS, PCM_BUTTONS), hex(addr))
       self.assertTrue(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)),
                       (hex(addr), dat.hex(), self.frame, self.speed, self.angle, target))
       self.sent[addr] += 1
