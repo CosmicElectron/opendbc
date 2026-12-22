@@ -178,7 +178,8 @@ void set_desired_angle_last(int t){
 
 // The Dolphin's constants are not measured yet, so its safety code refuses everything. This fills in made-up ones, for
 // testing the code that will use the real ones. Call it after set_safety_hooks. 1 to 5 leave one of them out, 0 none.
-void byd_dolphin_pretend_measured(int missing){
+// max_angle has to be one of those in limits.
+void byd_dolphin_pretend_measured(int missing, int max_angle){
   #define PRETEND_SLIP_FACTOR -0.0006212156421425152f  // calc_slip_factor(VM)
   static const AngleSteeringParams params[] = {
     {.slip_factor = PRETEND_SLIP_FACTOR, .steer_ratio = 15.0f, .wheelbase = 2.70f},
@@ -186,14 +187,20 @@ void byd_dolphin_pretend_measured(int missing){
     {.slip_factor = PRETEND_SLIP_FACTOR, .steer_ratio = 0.0f, .wheelbase = 2.70f},
   };
   static const AngleSteeringLimits limits[] = {
-    {.max_angle = 1200, .angle_deg_to_can = 10.0f, .frequency = 50U},
     {.max_angle = 0, .angle_deg_to_can = 10.0f, .frequency = 50U},
+    {.max_angle = 80, .angle_deg_to_can = 10.0f, .frequency = 50U},
+    {.max_angle = 1200, .angle_deg_to_can = 10.0f, .frequency = 50U},
+    {.max_angle = 3000, .angle_deg_to_can = 10.0f, .frequency = 50U},
   };
+  int limit = 0;
+  while ((missing != 3) && (limits[limit].max_angle != max_angle)) {
+    limit++;
+  }
 
   SafetySetup *setups[] = {&safety_a.setup, &safety_b.setup};
   for (int i = 0; i < 2; i++) {
     setups[i]->byd_steer_params = &params[(missing <= 2) ? missing : 0];
-    setups[i]->byd_steer_limits = &limits[(missing == 3) ? 1 : 0];
+    setups[i]->byd_steer_limits = &limits[limit];
     setups[i]->byd_wheelspeed_to_kph = (missing == 4) ? 0.0f : 0.065f;
     setups[i]->byd_max_driver_torque = (missing == 5) ? 0 : 300;
     setups[i]->byd_platform_known = byd_dolphin_measured(setups[i]);

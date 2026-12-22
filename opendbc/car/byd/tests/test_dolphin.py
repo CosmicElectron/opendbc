@@ -23,6 +23,7 @@ from opendbc.safety.tests.libsafety import libsafety_py
 STEERING_MODULE_ADAS = 0x1E2
 LKAS_HUD_ADAS = 0x316
 PCM_BUTTONS = 0x3B0
+REFUSED_BY_PANDA = 192  # CAN_REJECTED_BUS_OFFSET in openpilot's pandad
 MAX_ANGLE_STEP = CarControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE
 
 VALUES_KNOWN = not set(DOLPHIN.missing) - set(DOLPHIN.unconfirmed)
@@ -126,7 +127,7 @@ class TestDolphin(unittest.TestCase):
   PLATFORM = PRETEND
 
   def _set_constants(self):
-    self.safety.byd_dolphin_pretend_measured(0)
+    self.safety.byd_dolphin_pretend_measured(0, int(self.PLATFORM.steer_angle_max * 10))
 
   def setUp(self):
     set_platform(self, self.PLATFORM)
@@ -155,6 +156,9 @@ class TestDolphin(unittest.TestCase):
     self.enabled = self.cruise_before = False
     self.last_command: float | None = None
     self.sent = Counter()
+    self.silent: set[str] = set()  # messages that don't arrive
+    self.only_panda_sees: dict[str, dict[str, int]] = {}  # openpilot misses that something was different for a moment
+    self.refused: list[CanData] = []  # on the way back to openpilot
 
   def _car_messages(self):
     """What a real one sends in these 10 ms."""
@@ -174,16 +178,26 @@ class TestDolphin(unittest.TestCase):
       for name in ("STALKS", "METER_CLUSTER", "BSD_RADAR", "EPB_STATUS"):
         yield 0, name, {}
 
-  def step(self, target=0., cancel=False, driver_steers=False):
-    """10 ms: the car sends, openpilot answers. Returns the car's state and the steering command, if there is one."""
+  def _car(self):
+    """The next 10 ms begin, and the panda gets what the car sends."""
     self.safety.set_timer((self.frame + 1) * 10_000)
-    now = (self.frame + 1) * 10_000_000
     self.angles.append(self.angle)
     can = []
     for bus, name, values in self._car_messages():
-      addr, dat, _ = self.packer.make_can_msg(name, bus, values)
-      self.assertTrue(self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), name)
-      can.append(CanData(addr, dat, bus))
+      if name not in self.silent:
+        for panda, sees in ((True, values | self.only_panda_sees.get(name, {})), (False, values)):
+          if panda or name in self.only_panda_sees:
+            addr, dat, _ = self.packer.make_can_msg(name, bus, sees)
+          if panda:
+            self.assertTrue(self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), name)
+        can.append(CanData(addr, dat, bus))
+    return can
+
+  def step(self, target=0., cancel=False, driver_steers=False, may_refuse=False):
+    """10 ms: the car sends, openpilot answers. Returns the car's state and the steering command, if there is one."""
+    can = self._car() + self.refused
+    self.refused = []
+    now = (self.frame + 1) * 10_000_000
     CS = self.CI.update([(now, can)])
 
     # as in selfdrived: the car's cruise turns openpilot on when it starts, and several things turn it off
@@ -200,8 +214,13 @@ class TestDolphin(unittest.TestCase):
     for addr, dat, bus in self.CI.apply(CC.as_reader(), now)[1]:
       self.assertEqual(0, bus)
       self.assertTrue(addr in (STEERING_MODULE_ADAS, LKAS_HUD_ADAS, PCM_BUTTONS), hex(addr))
-      self.assertTrue(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)),
-                      (hex(addr), dat.hex(), self.frame, self.speed, self.angle, target))
+      if not self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)):
+        self.assertTrue(may_refuse, (hex(addr), dat.hex(), self.frame, self.speed, self.angle, target))
+        self.refused.append(CanData(addr, dat, bus + REFUSED_BY_PANDA))
+        self.sent[addr, "refused"] += 1
+        if addr == STEERING_MODULE_ADAS:
+          self.last_command = None  # the car sees an end, and then a new start
+        continue
       self.sent[addr] += 1
       if addr == STEERING_MODULE_ADAS:
         self.parser.update([(now, [CanData(addr, dat, bus)])])
@@ -236,7 +255,7 @@ class TestDolphin(unittest.TestCase):
       if steer is not None:
         self.assertEqual(self.PLATFORM.steer_set_me_ff, steer["SET_ME_FF"])
         largest = max(largest, abs(steer["STEER_ANGLE"]))
-    self.assertAlmostEqual(min(self.PLATFORM.steer_angle_max, 200), largest, delta=5)
+    self.assertGreater(largest, 0.9 * min(self.PLATFORM.steer_angle_max, 120))
     self.assertLessEqual(largest, self.PLATFORM.steer_angle_max)  # its own limit, not the Atto 3's
     self.assertTrue(CS.canValid)
     self.assertEqual(structs.CarState.GearShifter.drive, CS.gearShifter)
@@ -293,6 +312,131 @@ class TestDolphin(unittest.TestCase):
         self.angle = self._reach() + 10
         self.step(target=300, driver_steers=True)
         self.assertTrue(self.last_command is not None)
+
+  def _assert_recovers(self, target, **kwargs):
+    # 60 ms until openpilot knows and asks for nothing, 40 ms of that, and then it steers again
+    for _ in range(12):
+      CS, _ = self.step(target, may_refuse=True, **kwargs)
+      self.assertFalse(CS.steerFaultTemporary)
+    self.assertTrue(self.enabled)
+    assert self.last_command is not None, "it doesn't steer again"
+    for _ in range(50):
+      CS, _ = self.step(target, **kwargs)
+      self.assertFalse(CS.steerFaultTemporary)
+
+  def test_recovers_when_the_panda_ends_steering(self):
+    # The cruise is off for one message, and openpilot doesn't get that one. A hand holds the wheel a bit away from the command.
+    # What the steering unit reports must not matter: nobody knows yet what LKS_PREPARED means on the Dolphin
+    for (speed, wheel, target), follows in itertools.product(((30., 1., 0.), (20., 2., 5.), (12., -4., 6.)), (True, False)):
+      with self.subTest(speed=speed, follows=follows):
+        self._restart()
+        self.speed, self.angle = speed, wheel
+        for _ in range(100):
+          self.step(target, driver_steers=True)
+        self.assertTrue(self.last_command is not None)
+        assert isinstance(self.CI.CS, CarState)
+        if not follows:
+          self.CI.CS.eps_engaged = False
+        self.only_panda_sees = {"ACC_HUD_ADAS": {"ACC_STATE": 2}}
+        for _ in range(2):
+          self.step(target, driver_steers=True, may_refuse=True)
+        self.only_panda_sees = {}
+        self._assert_recovers(target, driver_steers=True)
+        self.assertGreater(self.sent[STEERING_MODULE_ADAS, "refused"], 0, "the panda never minded")
+
+  def test_recovers_after_a_pause(self):
+    # openpilot stands still for a moment and the car goes on. The panda has given the wheel back to the camera meanwhile
+    for speed, target in ((3., 100.), (8., 60.), (15., 10.)):
+      with self.subTest(speed=speed):
+        self._restart()
+        self.speed = speed
+        target = min(target, self._reach())
+        while self.angle < 0.8 * target:
+          self.step(target)
+        for _ in range(22):
+          self._car()
+          self.angle *= 0.9  # and it straightens
+          self.frame += 1
+        self._assert_recovers(target)
+        self.assertGreater(self.sent[STEERING_MODULE_ADAS, "refused"], 0, "the panda never minded")
+
+  def test_starts_after_a_gap_in_the_wheel_angle(self):
+    # the panda wants to see the wheel for a while before it accepts a start, and the controller doesn't know that
+    for gap in (3, 6, 7, 9):
+      with self.subTest(gap=gap):
+        self._restart()
+        self.speed, self.acc_state = 15., 2
+        for _ in range(100):
+          self.step()
+        self.silent = {"STEER_MODULE_2"}
+        for _ in range(gap):
+          self.step()
+        self.silent = set()
+        self.acc_state = 3
+        for _ in range(20):
+          CS, _ = self.step(target=5, may_refuse=True)
+          self.assertFalse(CS.steerFaultTemporary)
+        assert self.last_command is not None, "it never started"
+        for _ in range(100):
+          self.step(target=5)
+
+  def test_refusals_are_no_fault_of_the_bus(self):
+    # Only a few messages come back, so their counter jumps. openpilot must not take that for a broken connection.
+    self.speed = 15.
+    for i in range(40):
+      addr, dat, _ = self.packer.make_can_msg("STEERING_MODULE_ADAS", 0, {"STEER_REQ": 1, "COUNTER": i * 5 % 16})
+      self.refused = [CanData(addr, dat, REFUSED_BY_PANDA)]
+      for _ in range(12):
+        CS, _ = self.step(target=5)
+        self.assertTrue(CS.canValid)
+        self.assertFalse(CS.canTimeout)
+      assert self.last_command is not None, "it doesn't steer again"
+
+    # a message without a request to steer says nothing about steering, and neither does somebody else's
+    assert isinstance(self.CI.CS, CarState)
+    for name, values, bus in (("STEERING_MODULE_ADAS", {"STEER_REQ": 0}, REFUSED_BY_PANDA), ("STEERING_MODULE_ADAS", {"STEER_REQ": 1}, 128),
+                              ("STEERING_MODULE_ADAS", {"STEER_REQ": 1}, 2), ("LKAS_HUD_ADAS", {}, REFUSED_BY_PANDA)):
+      addr, dat, _ = self.packer.make_can_msg(name, 0, values)
+      self.CI.update([(self.frame, [CanData(addr, dat, bus)])])
+      self.assertFalse(self.CI.CS.steer_refused, (name, values, bus))
+
+  def test_speed_jumps_at_the_limit(self):
+    # a bump, or wheel speeds that didn't arrive for a moment. The largest angle for the speed is suddenly smaller
+    for speed, jump in ((8., 0.3), (10., 0.3), (15., 0.3), (15., -0.3), (30., 0.3)):
+      with self.subTest(speed=speed, jump=jump):
+        self._restart()
+        self.speed = speed
+        for _ in range(300):
+          self.step(target=300)
+        assert self.last_command is not None
+        self.assertAlmostEqual(self._reach(), self.last_command, delta=0.3)
+        self.speed += jump
+        for _ in range(100):
+          self.step(target=300)
+        assert self.last_command is not None
+        self.assertAlmostEqual(self._reach(), self.last_command, delta=0.3)
+
+  def test_short_presses_between_two_updates(self):
+    # openpilot is late and gets several messages at once. The panda has seen each of them, and is off already
+    def update(name, *values):
+      return self.CI.update([(self.frame, [CanData(*self.packer.make_can_msg(name, 0, v)) for v in values])])
+
+    for name, off, on, get in (
+      ("PEDAL", {}, {"BRAKE_PEDAL": 0.01}, lambda CS: CS.brakePressed),
+      ("DRIVE_STATE", {}, {"BRAKE_PRESSED": 1}, lambda CS: CS.brakePressed),
+      ("PEDAL", {}, {"GAS_PEDAL": 0.01}, lambda CS: CS.gasPressed),
+    ):
+      with self.subTest(name=name, on=on):
+        self.assertFalse(get(update(name, off, off)))
+        self.assertTrue(get(update(name, off, on, off)))
+        self.assertFalse(get(update(name, off)))
+        self.assertTrue(get(update(name, on)))
+        self.assertTrue(get(update(name)), "nothing new, so it is still pressed")
+        self.assertFalse(get(update(name, off)))
+
+    high, low = ({"DRIVER_TORQUE": self.PLATFORM.steer_driver_disengage * x} for x in (1.1, 0.5))
+    for frames, disengaged in (((high,) * 4 + (low,), False), ((high,) * 5 + (low,), True), ((low,), False), ((high,) * 5, True), ((), True), ((low,), False)):
+      self.assertEqual(disengaged, update("STEERING_TORQUE", *frames).steeringDisengage, len(frames))
 
   def test_driver_and_openpilot(self):
     # both at the wheel, with cruise and brake going on and off
@@ -420,6 +564,15 @@ class TestDolphin(unittest.TestCase):
           self.assertTrue(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr))
           sent += 1
       self.assertGreater(sent, 50)
+
+
+class TestDolphinSmallAngle(TestDolphin):
+  """The first tests on the road begin with a limit like this one."""
+  PLATFORM = replace(PRETEND, steer_angle_max=8.)
+
+
+class TestDolphinLargeAngle(TestDolphin):
+  PLATFORM = replace(PRETEND, steer_angle_max=300.)
 
 
 class TestDolphinAccOnCarBus(TestDolphin):

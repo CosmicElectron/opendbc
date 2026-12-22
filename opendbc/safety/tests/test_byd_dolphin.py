@@ -59,6 +59,24 @@ class TestBydDolphinNotMeasured(unittest.TestCase):
         expected = known_or(python, 0.)  # not measured
         self.assertAlmostEqual(expected, panda, delta=abs(expected) * 1e-6, msg=f"{name} in byd.h has to be {expected:.10g}")
 
+  def test_plausible(self):
+    """A decimal point in the wrong place, or miles, would pass everything else: the panda gets the same number."""
+    for name, low, high in (
+      ("steer_ratio", 12, 20),  # Atto 3: 17.2
+      ("tire_stiffness_factor", 0.4, 2),  # Atto 3: 0.56 to 1, depending on the ratio it is used with
+      ("steer_angle_max", 5, 390),
+      ("wheelspeed_to_kph", 0.06, 0.08),  # Atto 3: 0.069
+      ("steer_driver_override", 5, 100),  # Atto 3: 22. A hand that only rests on the wheel already gives 6 to 10.
+      ("steer_driver_disengage", 10, 200),  # Atto 3: 100. The signal ends at 204.7.
+      ("steer_set_me_ff", 0, 255),
+    ):
+      with self.subTest(name):
+        value = getattr(DOLPHIN, name)
+        if not math.isnan(value):
+          self.assertTrue(low <= value <= high, f"{value} is hardly possible, it should be between {low} and {high}")
+    self.assertTrue(math.isnan(DOLPHIN.acc_bus) or DOLPHIN.acc_bus in (0, 2))
+    self.assertFalse(DOLPHIN.steer_driver_override >= DOLPHIN.steer_driver_disengage)
+
   def test_nothing_is_sent(self):
     self._skip_if_known()
     for flags in range(1 << 4):
@@ -81,7 +99,9 @@ class TestBydDolphinNotMeasured(unittest.TestCase):
                 (test_byd.PCM_BUTTONS, b"\x00\x00\x08\x00\x00\x00\x00\x00"))
     for missing in range(6):
       self._init(DOLPHIN_PARAM)
-      self.safety.byd_dolphin_pretend_measured(missing)
+      self.safety.byd_dolphin_pretend_measured(missing, 1200)
+      for counter in range(common.MAX_SAMPLE_VALS):  # the wheel is at 0
+        self.assertTrue(self.safety.safety_rx_hook(libsafety_py.make_CANPacket(0x11F, 0, bytes([0, 0, 0, 0, counter * 0x11]))))
       self.safety.set_controls_allowed(True)
       self.safety.set_cruise_engaged_prev(True)
       for addr, dat in messages:
@@ -112,7 +132,7 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
     self.VM = VehicleModel(CP)
 
   def _set_constants(self):
-    self.safety.byd_dolphin_pretend_measured(0)
+    self.safety.byd_dolphin_pretend_measured(0, self.STEER_ANGLE_MAX * 10)
 
   def _reset_safety_hooks(self):
     super()._reset_safety_hooks()
@@ -141,6 +161,14 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
 
   def _acc_state_msg(self, state, bus=None):
     return self.packer.make_can_msg_safety("ACC_HUD_ADAS", self.ACC_BUS if bus is None else bus, {"ACC_STATE": state})
+
+  def _angle_cmd_msg(self, angle, enabled, increment_timer=True):
+    msg = super()._angle_cmd_msg(angle, enabled, increment_timer)
+    # the car sends the wheel's angle all the time, the shared tests only when it changes
+    for copy in (self.safety.safety_a, self.safety.safety_b):
+      copy.state.byd_angle_ts = self.safety.microsecond_timer_get()
+      copy.state.byd_angle_frames = common.MAX_SAMPLE_VALS
+    return msg
 
   def _seen_speed(self, raw):
     """The speed the panda works with, after both roundings."""
@@ -317,6 +345,19 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
           self.safety.set_desired_angle_last(start)
           self.assertEqual(not over, self._tx(self._angle_cmd_msg((start + sign * (step + over)) / self.DEG_TO_CAN, True)))
 
+  def test_angle_cmd_when_disabled(self):
+    # The shared test goes to 90 degrees, whatever the maximum is. Without STEER_REQ only the wheel's angle may be sent,
+    # and the maximum if the wheel is further away.
+    angles = [round(share * self.STEER_ANGLE_MAX, 1) for share in (-1.5, -1, -0.9, -0.5, -0.1, 0, 0.1, 0.5, 0.9, 1, 1.5)]
+    for controls_allowed, wheel, angle in itertools.product((True, False), angles, angles):
+      self.safety.set_controls_allowed(controls_allowed)
+      self._reset_angle_measurement(wheel)
+      self._set_prev_desired_angle(angle)
+      expected = min(max(wheel, -self.STEER_ANGLE_MAX), self.STEER_ANGLE_MAX)
+      self.assertEqual(angle == expected, self._tx(self._angle_cmd_msg(angle, False)), (wheel, angle))
+      if not controls_allowed:
+        self.assertFalse(self._tx(self._angle_cmd_msg(angle, True)))
+
   def test_standstill(self):
     # the vehicle model alone accepts 200 degrees in one frame here
     for sign in (-1, 1):
@@ -330,12 +371,13 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
 
   def test_refused_angle_stays_refused(self):
     # the vehicle model accepts these at standstill. If they counted as the last command, they would pass the second time
-    for wheel, sign in itertools.product((-20, 0, 20), (-1, 1)):
-      for angle in (sign * (MAX_ANGLE_STEP + 0.1), sign * self.STEER_ANGLE_MAX / 2, sign * self.STEER_ANGLE_MAX, sign * (self.STEER_ANGLE_MAX + 0.1)):
-        with self.subTest(wheel=wheel, angle=angle):
+    turned = min(20, self.STEER_ANGLE_MAX - MAX_ANGLE_STEP)
+    for wheel, sign in itertools.product((-turned, 0, turned), (-1, 1)):
+      for angle in (MAX_ANGLE_STEP + 0.1, (MAX_ANGLE_STEP + self.STEER_ANGLE_MAX) / 2, self.STEER_ANGLE_MAX, self.STEER_ANGLE_MAX + 0.1):
+        with self.subTest(wheel=wheel, angle=sign * angle):
           self._start_steering(wheel)
           for _ in range(5):
-            self.assertFalse(self._tx(self._angle_cmd_msg(wheel + angle, True)))
+            self.assertFalse(self._tx(self._angle_cmd_msg(wheel + sign * angle, True)))
           self.assertEqual(wheel * self.DEG_TO_CAN, self.safety.get_desired_angle_last())
           self.assertTrue(self._tx(self._angle_cmd_msg(wheel + sign * MAX_ANGLE_STEP, True)))
 
@@ -348,7 +390,8 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
 
   def test_starts_where_the_wheel_is(self):
     # whatever the last command was
-    for wheel, sign, over in itertools.product((-50, 0, 50), (-1, 1), (0, 0.1)):
+    turned = min(50, self.STEER_ANGLE_MAX - MAX_ANGLE_STEP - 0.1)
+    for wheel, sign, over in itertools.product((-turned, 0, turned), (-1, 1), (0, 0.1)):
       with self.subTest(wheel=wheel, sign=sign, over=over):
         self._start_steering()
         self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))  # the end of it
@@ -358,24 +401,68 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
         self.assertEqual(not over, self._tx(self._angle_cmd_msg(start, True)))
 
     # a moving wheel has been at all of these in the last 60 ms
-    angles = (10, 11, 12, 13, 14, 15)
-    for turned, start, should_tx in itertools.product((1, -1), (4.9, 5, 20, 20.1), (True,)):
-      with self.subTest(turned=turned, start=start):
+    angles = (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5)
+    for direction, start in itertools.product((1, -1), (-7.6, -7.5, 7.5, 7.6)):
+      with self.subTest(direction=direction, start=start):
         self._start_steering()
         self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
-        for angle in angles[::turned]:
+        for angle in angles[::direction]:
           self.assertTrue(self._rx(self._angle_meas_msg(angle)))
         self.safety.set_desired_angle_last(round(start * self.DEG_TO_CAN))
-        self.assertEqual(should_tx == (5 <= start <= 20), self._tx(self._angle_cmd_msg(start, True)))
+        self.assertEqual(abs(start) <= 2.5 + MAX_ANGLE_STEP, self._tx(self._angle_cmd_msg(start, True)))
+
+  def test_starts_only_with_a_fresh_wheel_angle(self):
+    steer, idle = (self._angle_cmd_msg(0, steer) for steer in (True, False))
+    now = 0
+
+    def wheel_after(us):
+      nonlocal now
+      now += us
+      self.safety.set_timer(now)
+      self.assertTrue(self._rx(self._angle_meas_msg(0)))
+
+    # The whole test stays below the number of messages that the shared checks allow in 250 ms, or they would refuse the rest.
+    for silence, fresh in ((60000, True), (60001, False)):
+      with self.subTest(silence=silence):
+        self._reset_safety_hooks()
+        self.safety.set_controls_allowed(True)
+        self._reset_speed_measurement(0)
+        now = 1000000
+
+        # not before the wheel has been seen six times: angle_meas starts with zeros
+        self.safety.set_timer(now)
+        self.assertFalse(self._tx(steer))
+        for _ in range(common.MAX_SAMPLE_VALS - 1):
+          wheel_after(10000)
+        self.assertFalse(self._tx(steer))
+        wheel_after(10000)
+        self.assertTrue(self._tx(steer))
+
+        # not with an old angle. That only counts for the start: for the rest there are the shared checks of all messages.
+        self.safety.set_timer(now + silence)
+        self.assertTrue(self._tx(steer))
+        self.assertTrue(self._tx(idle))
+        self.assertEqual(fresh, self._tx(steer))
+
+        # and after such a break the angles from before it don't count
+        self.assertTrue(self._tx(idle))
+        wheel_after(silence)
+        for _ in range(common.MAX_SAMPLE_VALS - 2):
+          wheel_after(10000)
+        self.assertEqual(fresh, self._tx(steer))
+        self.assertTrue(self._tx(idle))
+        wheel_after(10000)
+        self.assertTrue(self._tx(steer))
 
   def test_silence_ends_steering(self):
     # the car doesn't follow here. While openpilot steers, that is none of the panda's business
     for silence, should_tx in ((20000, True), (STEER_TIMEOUT_US, True), (STEER_TIMEOUT_US + 1, False), (60000000, False)):
       with self.subTest(silence=silence):
         self._start_steering()
-        for angle in np.arange(0, 60, MAX_ANGLE_STEP):
+        away = min(55, self.STEER_ANGLE_MAX)
+        for angle in (*np.arange(0, away, MAX_ANGLE_STEP), away):
           self.assertTrue(self._tx(self._angle_cmd_msg(angle, True)))
-        msg = self._angle_cmd_msg(55, True, increment_timer=False)
+        msg = self._angle_cmd_msg(away, True, increment_timer=False)
         self.safety.set_timer((self.__class__.cnt_angle_cmd - 1) * int(1e6 / self.LATERAL_FREQUENCY) + silence)
         self.assertEqual(should_tx, self._tx(msg))
 
@@ -391,6 +478,15 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
           self.assertFalse(self._tx(self._angle_cmd_msg(limit + sign * beyond, True)))
           for _ in range(3):
             self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(limit, True)))
+
+
+class TestBydDolphinSmallAngleSafety(TestBydDolphinSafety):
+  """The first tests on the road begin with a limit like this one."""
+  STEER_ANGLE_MAX = 8
+
+
+class TestBydDolphinLargeAngleSafety(TestBydDolphinSafety):
+  STEER_ANGLE_MAX = 300
 
 
 class TestBydDolphinAccOnCarBusSafety(TestBydDolphinSafety):

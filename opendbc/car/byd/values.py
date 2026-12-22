@@ -187,7 +187,7 @@ SAFETY_PLATFORM_PARAMS: dict[str, SafetyPlatformParams] = {
   # WIP: while something is missing here, the car stays in dashcam mode and the controller sends nothing.
   # The panda has its own copy in byd.h and refuses everything until that one is filled in too.
   "BYD_DOLPHIN": SafetyPlatformParams(
-    wheelbase=2.70,
+    wheelbase=2.70,  # of the 2025 Premium. Its kerb weight of 1658 kg isn't needed: opendbc takes the tyre stiffness per kg.
     # TODO(from-drive-log): these two belong together, take both from the same line of the report
     steer_ratio=NOT_MEASURED,
     tire_stiffness_factor=NOT_MEASURED,
@@ -217,7 +217,8 @@ class CAR(Platforms):
     flags=BydFlags.EPS_ACK | BydFlags.LKS_HUD_CONTROL,
   )
   # TODO(from-drive-log): there is no entry in fingerprints.py yet, so no car can be recognized as this one. Enter every
-  # control unit that answered, not only some of them: see has_exact_firmware.
+  # control unit that answered in the first drive, not only some of them: see has_exact_firmware. The branch for that drive,
+  # dolphin-record, asks at all addresses from 0x700 to 0x7F7. This one only asks at those that are entered.
   BYD_DOLPHIN = BydPlatformConfig(
     [BydCarDocs("BYD Dolphin Premium 2025")],
     # The placeholders are those of a car that opendbc doesn't know (mock/values.py). openpilot calculates with them even

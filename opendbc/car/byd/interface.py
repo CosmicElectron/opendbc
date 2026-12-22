@@ -11,7 +11,9 @@ from opendbc.car.byd.values import BydFlags, BydSafetyFlags, DBC, DOLPHIN_WHEELS
 def has_exact_firmware(candidate, car_fw) -> bool:
   """Whether the car has exactly the control units in the list: every one has answered, with a version that is listed, and
   no other one has. The shared matching code needs less, two units in common can be enough for it. BYD uses the same units
-  in several models, so that doesn't tell which car this is."""
+  in several models, so that doesn't tell which car this is.
+
+  openpilot only asks at the addresses in fingerprints.py, so a unit that no BYD in there has stays unnoticed."""
   listed = {(addr, sub_addr): set(versions) for (_, addr, sub_addr), versions in FW_VERSIONS.get(candidate, {}).items()}
   found = build_fw_dict(car_fw, filter_brand="byd")
   return bool(listed) and found.keys() == listed.keys() and all(found[unit] <= listed[unit] for unit in listed)
@@ -32,16 +34,21 @@ class CarInterface(CarInterfaceBase):
     speed = {"WHEELSPEED_CLEAN": 36.0}
     if CP.flags & BydFlags.DOLPHIN:
       speed = dict.fromkeys(DOLPHIN_WHEELS, 36.0 / SAFETY_PLATFORM_PARAMS[CP.carFingerprint].wheelspeed_to_kph)
+
+    def receive(s, name, values):
+      addr, dat, bus = packer.make_can_msg(name, 0, values)
+      assert s.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)) == 1
+
     for _ in range(6):
-      for name, values in (("STEER_MODULE_2", {"STEER_ANGLE_2": 0.0}), ("WHEELSPEED_CLEAN", speed)):
-        addr, dat, bus = packer.make_can_msg(name, 0, values)
-        assert safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)) == 1
+      receive(safety, "STEER_MODULE_2", {"STEER_ANGLE_2": 0.0})
+      receive(safety, "WHEELSPEED_CLEAN", speed)
     safety.set_desired_angle_last(0)
     safety.set_controls_allowed(True)
 
     def on_frame(s, i):
-      # RT angle limits and byd_fwd timestamps need a non-zero clock.
+      # RT angle limits need a running clock, and the start of steering a fresh wheel angle.
       s.set_timer(int((i + 1) * 1e6 / 50))
+      receive(s, "STEER_MODULE_2", {"STEER_ANGLE_2": 0.0})
 
     def setup_cancel(s):
       s.set_cruise_engaged_prev(True)

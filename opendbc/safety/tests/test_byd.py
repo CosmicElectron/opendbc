@@ -65,14 +65,17 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._tx(self._angle_cmd_msg(391, True)))
 
   def test_platform_bit_unknown_denies_steer(self):
-    for platform in (0x300, 0x400):  # 0x300 is an Atto 3 and a Dolphin at once
-      self._reinit_with_param(int(BydSafetyFlags.LKS_ON) | platform)
-      self.assertFalse(self._tx(self._angle_cmd_msg(50, True)))
-      # nor anything else, and the camera's messages still reach the car
-      self.assertFalse(self._tx(self._lkas_hud_tx()))
-      self.assertFalse(self._tx(self.packer.make_can_msg_safety("PCM_BUTTONS", self.MAIN_BUS, self._button_values())))
-      self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, STEERING_MODULE_ADAS))
-      self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, LKAS_HUD_ADAS))
+    for platform, flags in itertools.product((0x300, 0x400), (0, BydSafetyFlags.LONG_CONTROL)):  # 0x300 is an Atto 3 and a Dolphin at once
+      with self.subTest(platform=hex(platform), flags=flags):
+        self._reinit_with_param(int(BydSafetyFlags.LKS_ON | flags) | platform)
+        self.assertFalse(self._tx(self._angle_cmd_msg(50, True)))
+        # nor anything else, and everybody's messages still reach the other side
+        for name, bus in (("LKAS_HUD_ADAS", self.MAIN_BUS), ("ACC_HUD_ADAS", self.MAIN_BUS), ("ACC_CMD", self.MAIN_BUS),
+                          ("PCM_BUTTONS", self.MAIN_BUS), ("PCM_BUTTONS", self.CAM_BUS)):
+          self.assertFalse(self._tx(self.packer.make_can_msg_safety(name, bus, {})), (name, bus))
+        for addr in range(0x800):
+          self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, addr), hex(addr))
+          self.assertEqual(self.CAM_BUS, self.safety.safety_fwd_hook(self.MAIN_BUS, addr), hex(addr))
 
   def test_platform_bit_atto3_explicit(self):
     atto = int(SAFETY_PLATFORM_PARAMS["BYD_ATTO_3"].safety_param)
@@ -99,8 +102,7 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.__class__.cnt_angle_cmd += 1
     return self.packer.make_can_msg_safety("STEERING_MODULE_ADAS", self.MAIN_BUS, values)
 
-  # start past t=0: byd_fwd_hook reads a zero timestamp as "openpilot never steered"
-  cnt_angle_cmd = 1
+  cnt_angle_cmd = 0
 
   def _angle_meas_msg(self, angle: float):
     values = {"STEER_ANGLE_2": angle}
@@ -408,22 +410,26 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   def test_timer_starts_over(self):
     # 71.6 minutes after openpilot's last message its age is 0 again. The camera must not be blocked then.
     ceiling = 2700000
-    for name, build in (("byd_op_steer_ts", lambda: self._angle_cmd_msg(0, False)), ("byd_op_hud_ts", self._lkas_hud_tx)):
-      with self.subTest(name):
-        self._reset_safety_hooks()
-        self._reset_angle_measurement(0)
-        self.assertTrue(self._tx(build()))
-        sent = getattr(self.safety.safety_a.state, name)
-        self.assertGreater(sent, 0)
-        # the car's messages never stop, and one that comes later than the longest timeout ends it
-        for age, remembered in ((0, sent), (ceiling, sent), (ceiling + 1, 0)):
-          self.safety.set_timer(sent + age)
-          self.assertTrue(self._rx(self._speed_msg(0)))
-          self.assertEqual(remembered, getattr(self.safety.safety_a.state, name))
-        for age in (0, 1000, 100000, 1000000):
-          self.safety.set_timer((sent + 2 ** 32 + age) % 2 ** 32)
-          self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, STEERING_MODULE_ADAS))
-          self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, LKAS_HUD_ADAS))
+    steer, hud = self._angle_cmd_msg(0, False), self._lkas_hud_tx()
+    for name, msg in (("byd_op_steer_sent", steer), ("byd_op_hud_sent", hud)):
+      # openpilot can also send at the very moment when the timer starts over, or right before
+      for sent in (1000000, 0, 2 ** 32 - 1):
+        with self.subTest(name, sent=sent):
+          self._reset_safety_hooks()
+          self._reset_angle_measurement(0)
+          self.safety.set_timer(sent)
+          self.assertTrue(self._tx(msg))
+          self.assertEqual(-1 if msg is steer else 0, self.safety.safety_fwd_hook(self.CAM_BUS, STEERING_MODULE_ADAS))
+          self.assertEqual(-1, self.safety.safety_fwd_hook(self.CAM_BUS, LKAS_HUD_ADAS))
+          # the car's messages never stop, and one that comes later than the longest timeout ends it
+          for age, remembered in ((0, True), (ceiling, True), (ceiling + 1, False)):
+            self.safety.set_timer((sent + age) % 2 ** 32)
+            self.assertTrue(self._rx(self._speed_msg(0)))
+            self.assertEqual(remembered, getattr(self.safety.safety_a.state, name))
+          for age in (0, 1000, 100000, 1000000):
+            self.safety.set_timer((sent + 2 ** 32 + age) % 2 ** 32)
+            self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, STEERING_MODULE_ADAS))
+            self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, LKAS_HUD_ADAS))
 
   def test_rejected_steer_keeps_camera_blocked(self):
     # A rate limited request still owns lateral; the camera must not steer bus 0 meanwhile.
@@ -511,7 +517,8 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self._reset_speed_measurement(10)
     self.safety.set_desired_angle_last(0)
 
-    for angle in (0, 30, 90, -90, 0):
+    for share in (0, 0.25, 0.75, -0.75, 0):
+      angle = share * min(self.STEER_ANGLE_MAX, 120)
       self._reset_angle_measurement(angle)
       self.assertTrue(self._tx(self._angle_cmd_msg(angle, False)))
       self.assertEqual(angle * self.DEG_TO_CAN, self.safety.get_desired_angle_last())

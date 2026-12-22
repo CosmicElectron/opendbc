@@ -216,6 +216,7 @@ def _cs(eps_engaged=True, lks_enabled=True, camera_lkas_state=0, angle=0.0, lks_
         buttons=None, buttons_ts=0, steering_pressed=False, stock_aeb=False, acc_cmd=None, standstill=False, v_ego=20.0,
         gas_pressed=False, camera_acc_state=0):
   return SimpleNamespace(
+    steer_refused=False,
     eps_engaged=eps_engaged,
     eps_standby=eps_standby,
     eps_idle=(not eps_engaged) and (not eps_standby),

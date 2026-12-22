@@ -353,8 +353,12 @@ typedef struct {
   bool byd_brake_switch;
   bool byd_brake_pedal;
   bool byd_op_steering;  // openpilot's last steering command was sent and had STEER_REQ set
+  bool byd_op_steer_sent;  // openpilot sent a steering command not long ago, at byd_op_steer_ts
+  bool byd_op_hud_sent;
   uint32_t byd_op_steer_ts;
   uint32_t byd_op_hud_ts;
+  uint32_t byd_angle_ts;
+  uint32_t byd_angle_frames;  // messages with the wheel's angle since the last break
   uint8_t byd_cam_lkas_state;
   // Length must match BYD_CAM_ACC_CMD_HIST in modes/byd.h
   uint8_t byd_cam_acc_cmd[3][6];

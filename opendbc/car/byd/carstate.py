@@ -32,6 +32,14 @@ GEAR_MAP = {
 }
 
 
+REFUSED_BY_PANDA = 192  # what the panda refuses to send comes back on this bus number + its own
+
+
+def seen(cp: CANParser, msg: str, sig: str) -> bool:
+  """Whether a signal is set, or was for a moment since the last update: the panda reacts to every single message."""
+  return bool(cp.vl[msg][sig]) or any(cp.vl_all[msg][sig])
+
+
 def cruise_enabled(acc_state: int, lks_enabled: bool) -> bool:
   # ACC_STATE 3/5 + our LKS latch (not camera LKAS_STATE). Same edge as byd_rx_hook.
   return acc_state in (3, 5) and lks_enabled
@@ -51,6 +59,7 @@ class CarState(CarStateBase):
     self.pcm_buttons_stock = {}
     self.pcm_buttons_ts = 0
     self.steer_not_accepted = False
+    self.steer_refused = False  # by the panda, until the controller has seen it
     self.parking_brake = False
     self.epb_on_frames = 0
     self.epb_off_frames = 0
@@ -90,13 +99,18 @@ class CarState(CarStateBase):
     ret.steeringTorqueEps = cp.vl["STEER_MODULE_2"]["DRIVER_EPS_TORQUE"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.platform.steer_driver_override, 5)
 
-    # Debounce per STEERING_TORQUE frame to match byd_rx_hook.
-    for driver_torque in cp.vl_all["STEERING_TORQUE"]["DRIVER_TORQUE"]:
+    # Debounce per STEERING_TORQUE frame to match byd_rx_hook, also if it was over again before this update.
+    driver_torques = cp.vl_all["STEERING_TORQUE"]["DRIVER_TORQUE"]
+    ret.steeringDisengage = not driver_torques and self.disengage_frames >= CCP.STEER_DRIVER_DISENGAGE_FRAMES
+    for driver_torque in driver_torques:
       if abs(driver_torque) > self.platform.steer_driver_disengage:
         self.disengage_frames = min(self.disengage_frames + 1, CCP.STEER_DRIVER_DISENGAGE_FRAMES)
       else:
         self.disengage_frames = 0
-    ret.steeringDisengage = self.disengage_frames >= CCP.STEER_DRIVER_DISENGAGE_FRAMES
+      ret.steeringDisengage |= self.disengage_frames >= CCP.STEER_DRIVER_DISENGAGE_FRAMES
+
+    if Bus.loopback in can_parsers:
+      self.steer_refused |= any(can_parsers[Bus.loopback].vl_all["STEERING_MODULE_ADAS"]["STEER_REQ"])
 
     # After first STEERING_TORQUE sample: engaged=PREP clear; standby=PREP+CRUISE (needs ack).
     if cp.ts_nanos["STEERING_TORQUE"]["LKS_PREPARED"] > 0:
@@ -159,11 +173,11 @@ class CarState(CarStateBase):
     ret.steerFaultTemporary = self.steer_not_accepted
 
     # gas / brake
-    ret.gasPressed = cp.vl["PEDAL"]["GAS_PEDAL"] > 0
-    ret.brakePressed = bool(cp.vl["DRIVE_STATE"]["BRAKE_PRESSED"])
+    ret.gasPressed = seen(cp, "PEDAL", "GAS_PEDAL")
+    ret.brakePressed = seen(cp, "DRIVE_STATE", "BRAKE_PRESSED")
     if self.CP.flags & BydFlags.DOLPHIN:
       # On two Atto 3s it moves about half a second before BRAKE_PRESSED, which a light touch never sets.
-      ret.brakePressed |= cp.vl["PEDAL"]["BRAKE_PEDAL"] > 0
+      ret.brakePressed |= seen(cp, "PEDAL", "BRAKE_PEDAL")
 
     # gear
     ret.gearShifter = GEAR_MAP.get(int(cp.vl["DRIVE_STATE"]["GEAR"]), GearShifter.unknown)
@@ -235,7 +249,11 @@ class CarState(CarStateBase):
       ("EPB_STATUS", float("nan")),
       ("PCM_BUTTONS", 20),
     ]
-    return {
+    parsers = {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], body_messages, 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
     }
+    if CP.flags & BydFlags.DOLPHIN:
+      parsers[Bus.loopback] = CANParser(DBC[CP.carFingerprint][Bus.pt], [("STEERING_MODULE_ADAS", float("nan"))], REFUSED_BY_PANDA)
+      parsers[Bus.loopback].message_states[0x1E2].ignore_counter = True  # only some of them come back
+    return parsers

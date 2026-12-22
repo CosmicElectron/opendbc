@@ -1,8 +1,8 @@
 import numpy as np
 
 from opendbc.can.packer import CANPacker
-from opendbc.car import Bus, DT_CTRL
-from opendbc.car.lateral import apply_steer_angle_limits_vm, get_max_angle_vm
+from opendbc.car import Bus, DT_CTRL, rate_limit
+from opendbc.car.lateral import apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.byd import bydcan
@@ -233,9 +233,11 @@ class CarController(CarControllerBase):
       self.steer_fault_latched = False
       self.ack_attempts = 0
 
-    # Warm-up: REQ=0 at measured angle before first REQ=1 (panda rate-limit ref).
-    if own_steer and not self.send_op_last:
+    # Warm-up: REQ=0 at measured angle before first REQ=1 (panda rate-limit ref). Again when the panda has refused a
+    # command, whatever the reason: its reference is the wheel then, and it would refuse everything else that isn't close.
+    if own_steer and (not self.send_op_last or CS.steer_refused):
       self.warm_up_left = self.CCP.STEER_WARM_UP_FRAMES
+    CS.steer_refused = False
 
     # Keep 0x1E2; drop STEER_REQ while driver torque is high.
     if CS.out.steeringPressed:
@@ -305,8 +307,14 @@ class CarController(CarControllerBase):
     # First REQ=1 repeats the angle of the prior REQ=0 frame.
     first_req = lat_send and not self.lat_send_last
     if not first_req:
-      self.apply_angle_last = apply_steer_angle_limits_vm(desired_angle, self.apply_angle_last, CS.out.vEgoRaw,
+      last = self.apply_angle_last
+      self.apply_angle_last = apply_steer_angle_limits_vm(desired_angle, last, CS.out.vEgoRaw,
                                                           CS.out.steeringAngleDeg, lat_send, self.CCP, self.VM)
+      if self.CP.flags & BydFlags.DOLPHIN and lat_send:
+        # That cuts the angle down to the limit at once when the measured speed jumps. The panda allows a bit more there,
+        # but no larger step than otherwise.
+        step = min(get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1), self.VM, self.CCP), self.CCP.ANGLE_LIMITS.MAX_ANGLE_RATE)
+        self.apply_angle_last = rate_limit(self.apply_angle_last, last, -step, step)
 
     if own_steer:
       can_sends.append(bydcan.create_steering_control(
