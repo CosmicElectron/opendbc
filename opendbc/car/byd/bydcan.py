@@ -11,6 +11,10 @@ BYD_RADAR_K1 = {
 
 
 def byd_checksum(address: int, sig, d: bytearray) -> int:
+  if address == 0x11F:
+    # the steering angle has a 4-bit checksum: all half bytes of the message XORed together give 0
+    xor = d[0] ^ d[1] ^ d[2] ^ d[3] ^ (d[4] & 0xF)
+    return (xor >> 4) ^ (xor & 0xF)
   return (~sum(d[:7])) & 0xFF
 
 

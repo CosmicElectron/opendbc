@@ -11,11 +11,14 @@ from opendbc.car.vehicle_model import VehicleModel
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import away_round
 
+STEER_MODULE_2 = 0x11F
 STEERING_MODULE_ADAS = 0x1E2
 LKAS_HUD_ADAS = 0x316
 ACC_HUD_ADAS = 0x32D
 ACC_CMD = 0x32E
 PCM_BUTTONS = 0x3B0
+
+STEERING_ANGLE_FRAMES = ("9ff292ff55", "2cff0cffce", "f4ff02ff2b", "2d0003ffc0", "950301ff86", "691202ff1f")
 
 
 def safety_max_can(max_angle_float, can_offset=0):
@@ -187,8 +190,28 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
           self.assertEqual(speed_min, self.safety.get_vehicle_speed_min())
           self.assertEqual(speed_max, self.safety.get_vehicle_speed_max())
 
+  def test_rx_steering_angle(self):
+    # frames recorded on two different cars
+    recorded = [bytes.fromhex(frame) for frame in STEERING_ANGLE_FRAMES]
+    for dat in recorded:
+      with self.subTest(frame=dat.hex()):
+        self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+        self.safety.init_tests()
+        self.assertTrue(self._rx(common.make_msg(self.MAIN_BUS, STEER_MODULE_2, dat=dat)))
+        angle = int.from_bytes(dat[:2], "little", signed=True)
+        self.assertEqual((0, 0), (min(0, angle) - self.safety.get_angle_meas_min(), max(0, angle) - self.safety.get_angle_meas_max()))
+
+        # every single wrong bit is noticed and turns controls off
+        for bit in range(len(dat) * 8):
+          wrong = bytearray(dat)
+          wrong[bit // 8] ^= 1 << (bit % 8)
+          self.safety.set_controls_allowed(True)
+          self.assertFalse(self._rx(common.make_msg(self.MAIN_BUS, STEER_MODULE_2, dat=bytes(wrong))), bit)
+          self.assertFalse(self.safety.get_controls_allowed())
+
   def test_rx_counters(self):
     for name, bus, signal, value in (
+      ("STEER_MODULE_2", self.MAIN_BUS, "STEER_ANGLE_2", 72),
       ("WHEELSPEED_CLEAN", self.MAIN_BUS, "WHEELSPEED_CLEAN", 72),
       ("ACC_HUD_ADAS", self.CAM_BUS, "ACC_STATE", 3),
     ):
@@ -237,7 +260,7 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
         self.assertEqual(not should_disengage, self.safety.get_controls_allowed())
 
   def test_rx_checksum(self):
-    # 8-byte BYD frames use (~sum) in the last byte. STEER_MODULE_2 is 4-bit, so that stays ignored.
+    # 8-byte BYD frames use (~sum) in the last byte. STEER_MODULE_2 has its own test.
     checked = (
       self._driver_torque_msg(0),
       self._speed_msg(0),

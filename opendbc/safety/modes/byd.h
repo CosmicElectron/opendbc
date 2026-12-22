@@ -84,22 +84,42 @@ static bool byd_cam_acc_cmd_match(const CANPacket_t *msg) {
 }
 
 static uint8_t byd_get_counter(const CANPacket_t *msg) {
-  // Speed uses the high nibble; cruise status uses the low nibble.
-  return (msg->addr == 0x1F0U) ? (msg->data[6] >> 4) : (msg->data[6] & 0xFU);
+  uint8_t counter;
+  if (msg->addr == 0x11FU) {
+    counter = msg->data[4] & 0xFU;
+  } else if (msg->addr == 0x1F0U) {
+    // Speed uses the high nibble; cruise status uses the low nibble.
+    counter = msg->data[6] >> 4;
+  } else {
+    counter = msg->data[6] & 0xFU;
+  }
+  return counter;
 }
 
 static uint32_t byd_get_checksum(const CANPacket_t *msg) {
   int len = GET_LEN(msg);
-  return msg->data[len - 1];
+  uint32_t checksum = msg->data[len - 1];
+  if (msg->addr == 0x11FU) {
+    checksum >>= 4;
+  }
+  return checksum;
 }
 
 static uint32_t byd_compute_checksum(const CANPacket_t *msg) {
-  uint8_t checksum = 0;
-  int len = GET_LEN(msg);
-  for (int i = 0; i < (len - 1); i++) {
-    checksum += msg->data[i];
+  uint32_t ret;
+  if (msg->addr == 0x11FU) {
+    // The steering angle has a 4-bit checksum: all nibbles of the message XORed together give 0.
+    const uint8_t xor = msg->data[0] ^ msg->data[1] ^ msg->data[2] ^ msg->data[3] ^ (msg->data[4] & 0xFU);
+    ret = ((uint32_t)xor >> 4) ^ ((uint32_t)xor & 0xFU);
+  } else {
+    uint8_t checksum = 0;
+    int len = GET_LEN(msg);
+    for (int i = 0; i < (len - 1); i++) {
+      checksum += msg->data[i];
+    }
+    ret = 0xFFU - (uint32_t)checksum;
   }
-  return 0xFFU - (uint32_t)checksum;
+  return ret;
 }
 
 static void byd_rx_hook(const CANPacket_t *msg) {
@@ -329,7 +349,7 @@ static safety_config byd_init(uint16_t param) {
   };
 
   static const RxCheck byd_rx_checks[] = {
-    {.msg = {{0x11F, 0, 5, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // STEER_MODULE_2 (4-bit checksum)
+    {.msg = {{0x11F, 0, 5, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                              // STEER_MODULE_2
     {.msg = {{0x1FC, 0, 8,  50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},                          // STEERING_TORQUE
     {.msg = {{0x1F0, 0, 8,  50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                              // WHEELSPEED_CLEAN
     {.msg = {{0x242, 0, 8,  50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},                          // DRIVE_STATE
@@ -341,7 +361,7 @@ static safety_config byd_init(uint16_t param) {
 
   // 0x32E RX only in long mode (lat-only must not fault on ACC_CMD dropout).
   static const RxCheck byd_long_rx_checks[] = {
-    {.msg = {{0x11F, 0, 5, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{0x11F, 0, 5, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{0x1FC, 0, 8,  50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{0x1F0, 0, 8,  50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{0x242, 0, 8,  50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
