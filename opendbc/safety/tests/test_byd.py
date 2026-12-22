@@ -419,6 +419,26 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.assertEqual(0, self.safety.safety_fwd_hook(2, STEERING_MODULE_ADAS))
     self.assertEqual(0, self.safety.safety_fwd_hook(2, LKAS_HUD_ADAS))
 
+  def test_timer_starts_over(self):
+    # 71.6 minutes after openpilot's last message its age is 0 again. The camera must not be blocked then.
+    ceiling = 2700000
+    for name, build in (("byd_op_steer_ts", lambda: self._angle_cmd_msg(0, False)), ("byd_op_hud_ts", self._lkas_hud_tx)):
+      with self.subTest(name):
+        self._reset_safety_hooks()
+        self._reset_angle_measurement(0)
+        self.assertTrue(self._tx(build()))
+        sent = getattr(self.safety.safety_a.state, name)
+        self.assertGreater(sent, 0)
+        # the car's messages never stop, and one that comes later than the longest timeout ends it
+        for age, remembered in ((0, sent), (ceiling, sent), (ceiling + 1, 0)):
+          self.safety.set_timer(sent + age)
+          self.assertTrue(self._rx(self._speed_msg(0)))
+          self.assertEqual(remembered, getattr(self.safety.safety_a.state, name))
+        for age in (0, 1000, 100000, 1000000):
+          self.safety.set_timer((sent + 2 ** 32 + age) % 2 ** 32)
+          self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, STEERING_MODULE_ADAS))
+          self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, LKAS_HUD_ADAS))
+
   def test_rejected_steer_keeps_camera_blocked(self):
     # A rate limited request still owns lateral; the camera must not steer bus 0 meanwhile.
     self.safety.set_controls_allowed(True)

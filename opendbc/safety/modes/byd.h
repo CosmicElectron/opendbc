@@ -229,6 +229,14 @@ static void byd_rx_hook(const CANPacket_t *msg) {
   if (safety_setup.byd_longitudinal && msg_matches(msg, 0x32EU, 2U)) {
     byd_cam_acc_cmd_push(msg);
   }
+
+  // The timer starts over every 71.6 minutes. An old message would look new then and block the camera's for a moment.
+  if (safety_get_ts_elapsed(safety_ts, safety.byd_op_steer_ts) > BYD_OP_HUD_CEILING_US) {
+    safety.byd_op_steer_ts = 0U;
+  }
+  if (safety_get_ts_elapsed(safety_ts, safety.byd_op_hud_ts) > BYD_OP_HUD_CEILING_US) {
+    safety.byd_op_hud_ts = 0U;
+  }
 }
 
 static bool byd_tx_hook(const CANPacket_t *msg) {
