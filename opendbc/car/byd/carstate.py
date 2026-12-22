@@ -18,7 +18,7 @@ _BUTTON_FRAME = (
 )
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.byd.values import BydFlags, DBC, DOLPHIN_WHEELS, SAFETY_PLATFORM_PARAMS, CarControllerParams as CCP
+from opendbc.car.byd.values import BydFlags, DBC, DOLPHIN_WHEELS, SAFETY_PLATFORM_PARAMS, CarControllerParams as CCP, known_or
 from opendbc.car.interfaces import CarStateBase
 
 GearShifter = structs.CarState.GearShifter
@@ -74,12 +74,14 @@ class CarState(CarStateBase):
 
     # speed
     if self.CP.flags & BydFlags.DOLPHIN:
-      speed_kph = sum(cp.vl["WHEELSPEED_CLEAN"][wheel] for wheel in DOLPHIN_WHEELS) / 4 * self.platform.wheelspeed_to_kph
+      wheels = [cp.vl["WHEELSPEED_CLEAN"][wheel] for wheel in DOLPHIN_WHEELS]
+      speed_kph = sum(wheels) / 4 * known_or(self.platform.wheelspeed_to_kph, 0.)
+      ret.standstill = not any(wheels)  # as in byd_rx_hook
     else:
       speed_kph = cp.vl["WHEELSPEED_CLEAN"]["WHEELSPEED_CLEAN"]
+      ret.standstill = speed_kph < 0.1
     ret.vEgoRaw = speed_kph * CV.KPH_TO_MS
     ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = speed_kph == 0 if self.CP.flags & BydFlags.DOLPHIN else speed_kph < 0.1  # as in byd_rx_hook
     ret.vEgoCluster = ret.vEgo
 
     # steering wheel
@@ -111,9 +113,10 @@ class CarState(CarStateBase):
 
     # LKS latch from bus 0 only (ignore bus 2 spoofs).
     self.lks_btn_rising = False
+    if self.CP.flags & BydFlags.DOLPHIN:
+      self.lks_enabled = True  # it engages with its cruise alone, so the button changes nothing
     for btn in cp.vl_all["PCM_BUTTONS"]["LKAS_ON_BTN"]:
-      # the Dolphin engages with its cruise alone, so this button does nothing there
-      pressed = bool(btn) and bool(self.CP.flags & BydFlags.LKS_HUD_CONTROL)
+      pressed = bool(btn) and not self.CP.flags & BydFlags.DOLPHIN
       if pressed and not self.lks_btn_last:
         self.lks_enabled = not self.lks_enabled
         self.lks_btn_rising = True
@@ -158,6 +161,9 @@ class CarState(CarStateBase):
     # gas / brake
     ret.gasPressed = cp.vl["PEDAL"]["GAS_PEDAL"] > 0
     ret.brakePressed = bool(cp.vl["DRIVE_STATE"]["BRAKE_PRESSED"])
+    if self.CP.flags & BydFlags.DOLPHIN:
+      # On two Atto 3s it moves about half a second before BRAKE_PRESSED, which a light touch never sets.
+      ret.brakePressed |= cp.vl["PEDAL"]["BRAKE_PEDAL"] > 0
 
     # gear
     ret.gearShifter = GEAR_MAP.get(int(cp.vl["DRIVE_STATE"]["GEAR"]), GearShifter.unknown)

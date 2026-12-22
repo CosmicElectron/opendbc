@@ -22,7 +22,7 @@ from opendbc.car.mg.values import CAR as MG
 # FIXME: add routes for these cars
 non_tested_cars = [
   MOCK.MOCK,
-  BYD.BYD_DOLPHIN,  # WIP, nobody has recorded one yet
+  BYD.BYD_DOLPHIN,  # WIP. TODO(from-drive-log): add a route, then test_models checks the port against it
   GM.CADILLAC_ATS,
   GM.HOLDEN_ASTRA,
   GM.CHEVROLET_MALIBU,

@@ -2,7 +2,7 @@ import numpy as np
 
 from opendbc.can.packer import CANPacker
 from opendbc.car import Bus, DT_CTRL
-from opendbc.car.lateral import apply_steer_angle_limits_vm
+from opendbc.car.lateral import apply_steer_angle_limits_vm, get_max_angle_vm
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.byd import bydcan
@@ -217,6 +217,11 @@ class CarController(CarControllerBase):
 
     self.VM = VehicleModel(get_safety_CP(CP.carFingerprint))
 
+  def _wheel_in_reach(self, CS):
+    """Whether openpilot may ask for the angle that the wheel has now, and had in the last message."""
+    limit = min(self.CCP.ANGLE_LIMITS.STEER_ANGLE_MAX, get_max_angle_vm(max(CS.out.vEgoRaw, 1), self.VM, self.CCP))
+    return max(abs(CS.out.steeringAngleDeg), abs(self.apply_angle_last)) <= limit
+
   def _steer_tx(self, CC, CS, own_steer):
     if not CC.enabled:
       self.standby_slots = 0
@@ -277,6 +282,10 @@ class CarController(CarControllerBase):
       self.ack_slots -= 1
     else:
       lat_send = CC.latActive and not driver_yield
+      # Don't start in a turn that is too tight for openpilot: its first command would pull the wheel back in one step.
+      # The Dolphin's limit can be lower than what a junction needs. The panda refuses to start there as well.
+      if self.CP.flags & BydFlags.DOLPHIN and not self.lat_send_last and not self._wheel_in_reach(CS):
+        lat_send = False
 
     return lat_send, ack, driver_yield
 

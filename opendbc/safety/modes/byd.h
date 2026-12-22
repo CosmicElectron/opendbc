@@ -13,12 +13,12 @@
 #define BYD_PARAM_PLATFORM_DOLPHIN 0x0200U
 
 // WIP Dolphin. TODO(from-drive-log): 0 stands for a value that nobody has measured on this car yet. The panda refuses
-// every message until all of them are filled in, here and in values.py.
-#define BYD_DOLPHIN_STEER_RATIO 0.0f
-#define BYD_DOLPHIN_SLIP_FACTOR 0.0f        // calc_slip_factor(VM)
-#define BYD_DOLPHIN_WHEELSPEED_TO_KPH 0.0f
-#define BYD_DOLPHIN_MAX_ANGLE 0             // 0.1 deg
-#define BYD_DOLPHIN_MAX_DRIVER_TORQUE 0     // same unit as BYD_DRIVER_TORQUE_DISENGAGE
+// every message until all of them are filled in. Begin with values.py: test_same_as_in_python then says what belongs here.
+#define BYD_DOLPHIN_STEER_RATIO 0.0f        // steer_ratio
+#define BYD_DOLPHIN_SLIP_FACTOR 0.0f        // calc_slip_factor(VM), from the wheelbase and tire_stiffness_factor
+#define BYD_DOLPHIN_WHEELSPEED_TO_KPH 0.0f  // wheelspeed_to_kph
+#define BYD_DOLPHIN_MAX_ANGLE 0             // steer_angle_max * 10
+#define BYD_DOLPHIN_MAX_DRIVER_TORQUE 0     // steer_driver_disengage * 10
 
 #define BYD_DOLPHIN_MAX_ANGLE_STEP 50       // 5 deg per 20 ms, mirrored in values.py as MAX_ANGLE_RATE
 
@@ -160,28 +160,30 @@ static void byd_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, 0x1F0U, 0U)) {
     uint32_t speed = GET_BYTES_LE(msg, 0, 2);  // WHEELSPEED_CLEAN
-    float speed_kph = (float)speed * BYD_WHEELSPEED_TO_KPH;
+    float wheels = 1.0f;
     if (safety_setup.byd_dolphin) {
       // four 12-bit wheel speeds: FL, FR, BL, BR
       speed = (GET_BYTES_LE(msg, 0, 2) & 0xFFFU) + (GET_BYTES_LE(msg, 2, 2) & 0xFFFU) +
               (GET_BYTES_LE(msg, 3, 2) >> 4) + (GET_BYTES_LE(msg, 5, 2) & 0xFFFU);
-      speed_kph = (float)speed / 4.0f * safety_setup.byd_wheelspeed_to_kph;
+      wheels = 4.0f;
     }
     safety.vehicle_moving = speed > 0U;
-    UPDATE_VEHICLE_SPEED(speed_kph * KPH_TO_MS);
+    UPDATE_VEHICLE_SPEED((float)speed / wheels * safety_setup.byd_wheelspeed_to_kph * KPH_TO_MS);
   }
 
   // Brake from DRIVE_STATE. Gas is PEDAL; RAW_THROTTLE stays high under ACC.
   if (msg_matches(msg, 0x242U, 0U)) {
-    safety.brake_pressed = GET_BIT(msg, 37U);   // BRAKE_PRESSED
+    safety.byd_brake_switch = GET_BIT(msg, 37U);   // BRAKE_PRESSED
   }
   if (msg_matches(msg, 0x342U, 0U)) {
     safety.gas_pressed = msg->data[0] > 0U;              // GAS_PEDAL
+    // BRAKE_PEDAL. On two Atto 3s it moves about half a second before BRAKE_PRESSED, which a light touch never sets.
+    safety.byd_brake_pedal = safety_setup.byd_dolphin && (msg->data[1] > 0U);
   }
+  safety.brake_pressed = safety.byd_brake_switch || safety.byd_brake_pedal;
 
   // Driver LKS button on bus 0 only (not camera LKAS_STATE; ignore bus 2 spoofs).
-  // The Dolphin engages with its cruise alone.
-  if (!safety_setup.byd_dolphin && msg_matches(msg, 0x3B0U, 0U)) {
+  if (msg_matches(msg, 0x3B0U, 0U)) {
     safety.byd_stock_btns_prev = safety.byd_stock_btns;
     safety.byd_stock_btns = byd_button_mask(msg);
     const bool btn = GET_BIT(msg, 6U);
@@ -209,6 +211,7 @@ static void byd_rx_hook(const CANPacket_t *msg) {
   const uint32_t acc_bus = safety_setup.byd_acc_on_car_bus ? 0U : 2U;
   if (msg_matches(msg, 0x32DU, acc_bus)) {
     // ACC_STATE: 0=OFF, 2=ACC_ON, 3=ACC_ACTIVE, 5=FORCE_ACCEL, 7=ERROR
+    // TODO(from-drive-log): confirm on the Dolphin. Another port reads the cruise state of the Seal from data[5] >> 4.
     uint8_t acc_state = (msg->data[2] >> 3) & 0x7U;
     safety.byd_acc_on = (acc_state == 3U) || (acc_state == 5U);
     safety.byd_acc_main = (acc_state == 2U) || safety.byd_acc_on;
@@ -239,40 +242,53 @@ static void byd_rx_hook(const CANPacket_t *msg) {
   }
 }
 
+// The Dolphin's own limits. The vehicle model hardly limits anything at walking pace, where the first tests take place.
+static bool byd_dolphin_steer_checks(int desired_angle) {
+  const int max_angle = safety_setup.byd_steer_limits->max_angle;
+  const bool max_violation = safety_max_limit_check(desired_angle, max_angle, -max_angle);
+  const bool step_violation = safety_max_limit_check(desired_angle, safety.desired_angle_last + BYD_DOLPHIN_MAX_ANGLE_STEP,
+                                                     safety.desired_angle_last - BYD_DOLPHIN_MAX_ANGLE_STEP);
+
+  // Steering starts where the wheel is. The last command doesn't tell that: it can be old, or cut off at the maximum.
+  const bool start = !safety.byd_op_steering || byd_stock_lat_allowed();
+  const bool start_violation = start && safety_max_limit_check(desired_angle, safety.angle_meas.max + BYD_DOLPHIN_MAX_ANGLE_STEP,
+                                                               safety.angle_meas.min - BYD_DOLPHIN_MAX_ANGLE_STEP);
+  return max_violation || step_violation || start_violation;
+}
+
 static bool byd_tx_hook(const CANPacket_t *msg) {
-  bool tx = true;
+  // Nothing goes to a platform without limits, and the camera's messages still reach it.
+  bool tx = safety_setup.byd_platform_known;
 
   // Steering: 0.1 deg/LSB, signed
-  if (msg->addr == 0x1E2U) {
-    if (!safety_setup.byd_platform_known) {
+  if (tx && (msg->addr == 0x1E2U)) {
+    int desired_angle = to_signed(GET_BYTES_LE(msg, 3, 2), 16);  // STEER_ANGLE
+    bool steer_req = GET_BIT(msg, 21U);  // STEER_REQ
+
+    const bool dolphin_violation = safety_setup.byd_dolphin && steer_req && byd_dolphin_steer_checks(desired_angle);
+
+    // Any OP 0x1E2 (incl. STEER_REQ=0) owns the EPS until timeout.
+    safety.byd_op_steer_ts = safety_ts;
+
+    if (steer_angle_cmd_checks_vm(desired_angle, steer_req, *safety_setup.byd_steer_limits, *safety_setup.byd_steer_params)) {
       tx = false;
-    } else {
-      int desired_angle = to_signed(GET_BYTES_LE(msg, 3, 2), 16);  // STEER_ANGLE
-      bool steer_req = GET_BIT(msg, 21U);  // STEER_REQ
-
-      // Any OP 0x1E2 (incl. STEER_REQ=0) owns the EPS until timeout.
-      safety.byd_op_steer_ts = safety_ts;
-
-      // The vehicle model hardly limits anything at walking pace, where the first tests take place.
-      if (safety_setup.byd_dolphin && steer_req) {
-        const int max_angle = safety_setup.byd_steer_limits->max_angle;
-        tx = !safety_max_limit_check(desired_angle, max_angle, -max_angle) &&
-             !safety_max_limit_check(desired_angle, safety.desired_angle_last + BYD_DOLPHIN_MAX_ANGLE_STEP,
-                                     safety.desired_angle_last - BYD_DOLPHIN_MAX_ANGLE_STEP);
-      }
-
-      if (steer_angle_cmd_checks_vm(desired_angle, steer_req, *safety_setup.byd_steer_limits, *safety_setup.byd_steer_params)) {
-        tx = false;
-      }
     }
+
+    if (dolphin_violation) {
+      tx = false;
+      // as the shared check does, or the refused angle would pass when it is sent again
+      const int max_angle = safety_setup.byd_steer_limits->max_angle;
+      safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -max_angle, max_angle);
+    }
+    safety.byd_op_steering = tx && steer_req;
   }
 
-  if (msg->addr == 0x316U) {
+  if (tx && (msg->addr == 0x316U)) {
     safety.byd_op_hud_ts = safety_ts;
   }
 
   // Bus 0: cancel-only while engaged. Bus 2: subset of last two stock frames; long blocks SET/RES/DEC/INC.
-  if (msg->addr == 0x3B0U) {
+  if (tx && (msg->addr == 0x3B0U)) {
     uint8_t mask = byd_button_mask(msg);
     if (msg->bus == 2U) {
       const uint8_t stock_bits = safety.byd_stock_btns | safety.byd_stock_btns_prev;
@@ -291,19 +307,11 @@ static bool byd_tx_hook(const CANPacket_t *msg) {
   }
 
   // 0x32E: our accel, or a recent camera frame (AEB passthrough).
-  if (msg->addr == 0x32EU) {
-    if (!safety_setup.byd_platform_known) {
+  if (tx && (msg->addr == 0x32EU)) {
+    int accel = ((int)msg->data[0] - 100) * 50;
+    if (!byd_cam_acc_cmd_match(msg) && longitudinal_accel_checks(accel, *safety_setup.byd_long_limits)) {
       tx = false;
-    } else {
-      int accel = ((int)msg->data[0] - 100) * 50;
-      if (!byd_cam_acc_cmd_match(msg) && longitudinal_accel_checks(accel, *safety_setup.byd_long_limits)) {
-        tx = false;
-      }
     }
-  }
-
-  if (safety_setup.byd_dolphin && !safety_setup.byd_platform_known) {
-    tx = false;
   }
 
   return tx;
@@ -356,13 +364,15 @@ static safety_config byd_init(uint16_t param) {
   static const LongitudinalLimits BYD_LONG_LIMITS_ZERO = { 0 };
 
   const uint16_t BYD_PARAM_LKS_ON = 2;
-  safety.byd_lks_on = GET_FLAG(param, BYD_PARAM_LKS_ON);
-  safety.byd_cam_lkas_state = 0xFFU;
-
   const uint16_t BYD_PARAM_ACC_ON_CAR_BUS = 8;
   safety_setup.byd_dolphin = (param & 0xFF00U) == BYD_PARAM_PLATFORM_DOLPHIN;
+
+  // The Dolphin engages with its cruise alone.
+  safety.byd_lks_on = safety_setup.byd_dolphin || GET_FLAG(param, BYD_PARAM_LKS_ON);
+  safety.byd_cam_lkas_state = 0xFFU;
+
   safety_setup.byd_acc_on_car_bus = safety_setup.byd_dolphin && GET_FLAG(param, BYD_PARAM_ACC_ON_CAR_BUS);
-  safety_setup.byd_wheelspeed_to_kph = BYD_DOLPHIN_WHEELSPEED_TO_KPH;
+  safety_setup.byd_wheelspeed_to_kph = safety_setup.byd_dolphin ? BYD_DOLPHIN_WHEELSPEED_TO_KPH : BYD_WHEELSPEED_TO_KPH;
   safety_setup.byd_max_driver_torque = safety_setup.byd_dolphin ? BYD_DOLPHIN_MAX_DRIVER_TORQUE : BYD_DRIVER_TORQUE_DISENGAGE;
 
 #ifdef ALLOW_DEBUG
@@ -434,8 +444,9 @@ static safety_config byd_init(uint16_t param) {
     {.msg = {{0x3B0, 0, 8,  20U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},                          // PCM_BUTTONS (LKS latch)
   };
 
-  // Counters and checksums sit in the same place in the public drives of two Atto 3s.
-  // TODO(from-drive-log): confirm them, the lengths and the rates on the Dolphin.
+  // Counters and checksums sit in the same place in the public drives of two Atto 3s. There is no 0x3B0 here, so the
+  // Dolphin's lane keeping button changes nothing.
+  // TODO(from-drive-log): confirm the counters, checksums, lengths and rates on the Dolphin.
   #define BYD_DOLPHIN_RX_CHECKS(acc_bus) \
     {.msg = {{0x11F, 0, 5, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},         /* STEER_MODULE_2 */ \
     {.msg = {{0x1FC, 0, 8,  50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},         /* STEERING_TORQUE */ \

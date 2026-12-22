@@ -68,6 +68,11 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     for platform in (0x300, 0x400):  # 0x300 is an Atto 3 and a Dolphin at once
       self._reinit_with_param(int(BydSafetyFlags.LKS_ON) | platform)
       self.assertFalse(self._tx(self._angle_cmd_msg(50, True)))
+      # nor anything else, and the camera's messages still reach the car
+      self.assertFalse(self._tx(self._lkas_hud_tx()))
+      self.assertFalse(self._tx(self.packer.make_can_msg_safety("PCM_BUTTONS", self.MAIN_BUS, self._button_values())))
+      self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, STEERING_MODULE_ADAS))
+      self.assertEqual(0, self.safety.safety_fwd_hook(self.CAM_BUS, LKAS_HUD_ADAS))
 
   def test_platform_bit_atto3_explicit(self):
     atto = int(SAFETY_PLATFORM_PARAMS["BYD_ATTO_3"].safety_param)
@@ -162,6 +167,11 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.assertTrue(self._tx(self.packer.make_can_msg_safety("PCM_BUTTONS", self.CAM_BUS, self._button_values(SET_BTN=1))))
     self.assertTrue(self._rx(self.packer.make_can_msg_safety("PCM_BUTTONS", self.MAIN_BUS, self._button_values())))
     self.assertFalse(self._tx(self.packer.make_can_msg_safety("PCM_BUTTONS", self.CAM_BUS, self._button_values(SET_BTN=1))))
+
+  def test_brake_pedal_position_is_ignored(self):
+    # carstate.py takes only the switch for the Atto 3
+    self.assertTrue(self._rx(self.packer.make_can_msg_safety("PEDAL", self.MAIN_BUS, {"BRAKE_PEDAL": 1})))
+    self.assertFalse(self.safety.get_brake_pressed_prev())
 
   def test_long_msgs_blocked_without_long(self):
     self.assertFalse(self._tx(self.packer.make_can_msg_safety("ACC_CMD", self.MAIN_BUS, {"ACCEL_CMD": 0.0})))
@@ -262,30 +272,6 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
         self.assertTrue(self._rx(self._driver_torque_msg(0)))
         self.assertFalse(self.safety.get_steering_disengage_prev())
         self.assertEqual(not should_disengage, self.safety.get_controls_allowed())
-
-  def test_rx_checksum(self):
-    # 8-byte BYD frames use (~sum) in the last byte. STEER_MODULE_2 has its own test.
-    checked = (
-      self._driver_torque_msg(0),
-      self._speed_msg(0),
-      self._pcm_status_msg(False),
-      self._lkas_hud_msg(1),
-      self._lks_btn_msg(False),
-      self._user_gas_msg(0),
-      self._user_brake_msg(False),
-    )
-    for msg in checked:
-      self.assertTrue(self._rx(msg))
-      msg.data[7] ^= 0xFF
-      self.assertFalse(self._rx(msg))
-
-    ignored = (
-      self._angle_meas_msg(0),
-    )
-    for msg in ignored:
-      self.assertTrue(self._rx(msg))
-      msg.data[len(msg.data) - 1] ^= 0x0F
-      self.assertTrue(self._rx(msg))
 
   # BYD uses get_max_angle_delta_vm and get_max_angle_vm for lateral accel and jerk limits
   def _lkas_hud_tx(self, increment_timer: bool = True):

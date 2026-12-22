@@ -1,5 +1,5 @@
 import math
-from dataclasses import astuple, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import IntFlag
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs
@@ -109,57 +109,105 @@ DOLPHIN_WHEELS = ("WHEELSPEED_FL", "WHEELSPEED_FR", "WHEELSPEED_BL", "WHEELSPEED
 NOT_MEASURED = math.nan
 
 
+def known_or(value: float, placeholder: float) -> float:
+  return placeholder if math.isnan(value) else value
+
+
 @dataclass(frozen=True)
 class SafetyPlatformParams:
   # Mirrored in safety/modes/byd.h, selected by the safetyParam platform bit.
-  # STEER_ANGLE_MAX is the EPS fault limit. ACCEL bounds feed byd_tx_hook.
+  # Nothing has a default: a line that gets lost must not become another car's value.
   wheelbase: float
   steer_ratio: float
-  steer_angle_max: float  # deg
+  tire_stiffness_factor: float
+  steer_angle_max: float  # deg. The Atto 3's EPS faults beyond it, for the Dolphin it is as far as openpilot may turn.
   accel_min: float  # m/s^2
   accel_max: float  # m/s^2
   safety_param: int  # high-byte platform bit, BYD_PARAM_PLATFORM_*
   wheelspeed_to_kph: float
-  acc_bus: float = 2  # where 0x32D arrives while the relay is open: 2 from the camera, 0 from the car
-  steer_driver_override: float = CarControllerParams.STEER_DRIVER_OVERRIDE  # only the controller uses it
-  steer_driver_disengage: float = CarControllerParams.STEER_DRIVER_DISENGAGE
-  steer_set_me_ff: float = 0xFF  # byte 5 of the steering command, only the controller uses it
+  acc_bus: float  # where 0x32D arrives while the relay is open: 2 from the camera, 0 from the car
+  steer_driver_override: float  # DRIVER_TORQUE where openpilot lets go of the wheel, only the controller uses it
+  steer_driver_disengage: float  # DRIVER_TORQUE where openpilot turns off
+  steer_set_me_ff: float  # byte 5 of the steering command, only the controller uses it
+  unconfirmed: tuple[str, ...]  # what else has to be looked at first
+
+  @property
+  def missing(self) -> list[str]:
+    """What is still unknown about this car."""
+    values = asdict(self)
+    unconfirmed = values.pop("unconfirmed")
+    return [name for name, value in values.items() if math.isnan(value)] + list(unconfirmed)
 
   @property
   def measured(self) -> bool:
-    """Only a car whose values are all known may be controlled."""
-    return not any(math.isnan(value) for value in astuple(self))
+    """Only a car about which everything is known may be controlled."""
+    return not self.missing
+
+
+# TODO(from-drive-log): what the Dolphin takes over from the Atto 3 without anybody having looked. Delete a line once the
+# drive shows the same, or change the code first. openpilot doesn't control the car while one is left.
+DOLPHIN_UNCONFIRMED = (
+  # With a wrong sign openpilot steers the wrong way, and the panda can't tell.
+  "0x11F STEER_ANGLE_2 grows to the left, and STEER_ANGLE in the camera's 0x1E2 has the same sign",
+  # create_steering_control: 1 and 0 as on the Atto 3. The only public frames of a Dolphin have 0 and +/-300.
+  "0x1E2 while nobody steers: STEER_REQ_ACTIVE_LOW and the two rate limits",
+  "0x1E2 while the camera steers: the same bits, and rate limits of up to +/-299",
+  # The controller only notices by this that the car doesn't take its commands. EPS_ACK is for the Atto 3's standby.
+  "0x1FC LKS_PREPARED is 0 exactly while the EPS follows, and whether there is a standby",
+  "0x342 BRAKE_PEDAL and 0x242 BRAKE_PRESSED are 0 while the foot is off, also when the car brakes by itself",
+  "0x32D ACC_STATE is 3 or 5 exactly while the cruise is active (another port reads the Seal's from byte 5)",
+  "0x32E and 0x32F come from the same side of the harness as 0x32D",
+  "0x3B0 ACC_ON_BTN switches the cruise off, and the message looks the same while nothing is pressed",
+  "0x316 LKAS_STATE, LKS_MODE and STEER_TAKEOVER show the same in the instrument cluster",
+  "gear, doors, driver's belt and parking brake: each one keeps openpilot from engaging, or wrongly doesn't",
+  "every message that carstate.py reads arrives, with the length, rate, checksum and counter that byd.h expects",
+  # Its 0x1E2 passes again 0.2 s after openpilot's last one. The Atto 3's camera is switched off by button meanwhile.
+  "what the car's own lane keeping does when openpilot starts, and right after the driver has switched it off",
+  # The Seal's camera ends cruise, lane keeping and AEB if 0x1FC doesn't follow the camera's own commands.
+  "whether the camera needs a changed copy of 0x1FC while openpilot steers",
+)
 
 
 SAFETY_PLATFORM_PARAMS: dict[str, SafetyPlatformParams] = {
   "BYD_ATTO_3": SafetyPlatformParams(
     wheelbase=2.72,
     steer_ratio=17.5,
+    tire_stiffness_factor=1.,
     steer_angle_max=390.,  # deg, EPS fault limit
     accel_min=-3.5,
     accel_max=2.0,
     safety_param=0x100,  # BYD_PARAM_PLATFORM_ATTO3, 1U << 8
     wheelspeed_to_kph=CarControllerParams.WHEELSPEED_TO_KPH,
+    acc_bus=2,
+    steer_driver_override=CarControllerParams.STEER_DRIVER_OVERRIDE,
+    steer_driver_disengage=CarControllerParams.STEER_DRIVER_DISENGAGE,
+    steer_set_me_ff=0xFF,
+    unconfirmed=(),
   ),
-  # WIP: while one value is missing here, the car stays in dashcam mode and the controller sends nothing.
+  # WIP: while something is missing here, the car stays in dashcam mode and the controller sends nothing.
   # The panda has its own copy in byd.h and refuses everything until that one is filled in too.
   "BYD_DOLPHIN": SafetyPlatformParams(
     wheelbase=2.70,
-    steer_ratio=NOT_MEASURED,  # TODO(from-drive-log)
-    steer_angle_max=NOT_MEASURED,  # TODO(from-drive-log): deg, begin with the largest angle its own camera asks for
+    # TODO(from-drive-log): these two belong together, take both from the same line of the report
+    steer_ratio=NOT_MEASURED,
+    tire_stiffness_factor=NOT_MEASURED,
+    # TODO(from-drive-log): begin with the largest angle its own camera asks for. openpilot doesn't start to steer while
+    # the wheel is turned further than this.
+    steer_angle_max=NOT_MEASURED,
     accel_min=0.,
     accel_max=0.,  # the car's own cruise control keeps the speed
     safety_param=0x200,  # BYD_PARAM_PLATFORM_DOLPHIN, 1U << 9
     wheelspeed_to_kph=NOT_MEASURED,  # TODO(from-drive-log)
     acc_bus=NOT_MEASURED,  # TODO(from-drive-log)
-    # TODO(from-drive-log): the Atto 3's 22 and 100 are about 2.4 and 11 Nm, if the Dolphin's 0x1FC has the same unit
+    # TODO(from-drive-log): in the unit of the DBC, which isn't Nm in spite of its name. The Atto 3's 22 and 100 are
+    # about 2.4 and 11 Nm, if the Dolphin's 0x1FC has the same scale.
     steer_driver_override=NOT_MEASURED,
     steer_driver_disengage=NOT_MEASURED,
-    # TODO(from-drive-log): 0x64 in the only public frames of a Dolphin. They also differ from create_steering_control
-    # while nobody steers: STEER_REQ_ACTIVE_LOW is 0 and the rate limits stay at +/-300.
-    steer_set_me_ff=NOT_MEASURED,
+    steer_set_me_ff=NOT_MEASURED,  # TODO(from-drive-log): 0x64 in the only public frames of a Dolphin
+    unconfirmed=DOLPHIN_UNCONFIRMED,
   ),
 }
+DOLPHIN = SAFETY_PLATFORM_PARAMS["BYD_DOLPHIN"]
 
 
 class CAR(Platforms):
@@ -168,10 +216,14 @@ class CAR(Platforms):
     CarSpecs(wheelbase=2.72, steerRatio=17.5),
     flags=BydFlags.EPS_ACK | BydFlags.LKS_HUD_CONTROL,
   )
-  # TODO(from-drive-log): there is no entry in fingerprints.py yet, so no car can be recognized as this one.
+  # TODO(from-drive-log): there is no entry in fingerprints.py yet, so no car can be recognized as this one. Enter every
+  # control unit that answered, not only some of them: see has_exact_firmware.
   BYD_DOLPHIN = BydPlatformConfig(
     [BydCarDocs("BYD Dolphin Premium 2025")],
-    CarSpecs(wheelbase=SAFETY_PLATFORM_PARAMS["BYD_DOLPHIN"].wheelbase, steerRatio=SAFETY_PLATFORM_PARAMS["BYD_DOLPHIN"].steer_ratio),
+    # The placeholders are those of a car that opendbc doesn't know (mock/values.py). openpilot calculates with them even
+    # in dashcam mode, and NaN would spread to its screen.
+    CarSpecs(wheelbase=DOLPHIN.wheelbase, steerRatio=known_or(DOLPHIN.steer_ratio, 13.),
+             tireStiffnessFactor=known_or(DOLPHIN.tire_stiffness_factor, 1.)),
     dbc_dict={Bus.pt: 'byd_dolphin'},  # TODO(from-drive-log): does it have radar tracks on bus 1?
     flags=BydFlags.DOLPHIN,  # TODO(from-drive-log): EPS_ACK as well, if 0x1FC shows the same standby as on the Atto 3
   )
