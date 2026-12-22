@@ -408,6 +408,10 @@ typedef struct {
 
   bool byd_longitudinal;
   bool byd_platform_known;
+  bool byd_dolphin;
+  bool byd_acc_on_car_bus;
+  float byd_wheelspeed_to_kph;
+  int byd_max_driver_torque;
   const AngleSteeringParams *byd_steer_params;
   const AngleSteeringLimits *byd_steer_limits;
   const LongitudinalLimits *byd_long_limits;

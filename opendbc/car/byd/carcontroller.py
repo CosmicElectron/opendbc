@@ -6,7 +6,7 @@ from opendbc.car.lateral import apply_steer_angle_limits_vm
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.byd import bydcan
-from opendbc.car.byd.values import BydFlags, CarControllerParams
+from opendbc.car.byd.values import BydFlags, CarControllerParams, SAFETY_PLATFORM_PARAMS
 from opendbc.car.vehicle_model import VehicleModel
 
 
@@ -194,6 +194,7 @@ class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
     self.CCP = CarControllerParams(CP)
+    self.platform = SAFETY_PLATFORM_PARAMS[CP.carFingerprint]
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.lks = LksCamera(self.CCP, self.CP, self.packer)
     self.apply_angle_last = 0.0
@@ -300,7 +301,7 @@ class CarController(CarControllerBase):
 
     if own_steer:
       can_sends.append(bydcan.create_steering_control(
-        self.packer, self.apply_angle_last, lat_send, cntr, ack))
+        self.packer, self.apply_angle_last, lat_send, cntr, ack, int(self.platform.steer_set_me_ff)))
       can_sends.append(bydcan.create_lkas_hud(
         self.packer, cntr, CS.lkas_hud, hud_control, CC.latActive, CS.lks_enabled))
 
@@ -366,6 +367,9 @@ class CarController(CarControllerBase):
     ))
 
   def update(self, CC, CS, now_nanos):
+    if not self.platform.measured:
+      return CC.actuators.as_builder(), []
+
     can_sends = []
     actuators = CC.actuators
     hud_control = CC.hudControl

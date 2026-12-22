@@ -176,6 +176,25 @@ void set_desired_angle_last(int t){
   SAFETY_SET(desired_angle_last, t);
 }
 
+// The Dolphin's constants are not measured yet, so its safety code refuses everything. This fills in made-up ones, for
+// testing the code that will use the real ones. Call it after set_safety_hooks.
+void byd_dolphin_pretend_measured(void){
+  static const AngleSteeringParams params = {
+    .slip_factor = -0.0006212156421425152f,  // calc_slip_factor(VM)
+    .steer_ratio = 15.0f,
+    .wheelbase = 2.70f,
+  };
+  static const AngleSteeringLimits limits = {.max_angle = 1200, .angle_deg_to_can = 10.0f, .frequency = 50U};
+  SafetyCopy *copies[] = {&safety_a, &safety_b};
+  for (int i = 0; i < 2; i++) {
+    copies[i]->setup.byd_steer_params = &params;
+    copies[i]->setup.byd_steer_limits = &limits;
+    copies[i]->setup.byd_wheelspeed_to_kph = 0.065f;
+    copies[i]->setup.byd_max_driver_torque = 300;
+    copies[i]->setup.byd_platform_known = true;
+  }
+}
+
 int get_desired_angle_last(void){
   return safety.desired_angle_last;
 }

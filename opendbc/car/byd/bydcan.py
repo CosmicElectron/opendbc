@@ -28,7 +28,7 @@ def byd_radar_checksum(address: int, sig, d: bytearray) -> int:
   return _crc8_j1850(d[33:64]) ^ k1 ^ 0x3A
 
 
-def create_steering_control(packer, apply_angle: float, lat_active: bool, counter: int, ack: bool = False):
+def create_steering_control(packer, apply_angle: float, lat_active: bool, counter: int, ack: bool = False, set_me_ff: int = 0xFF):
   # Stock rate limits +/-299 engaged, 0 disengaged. ack = camera standby wake (REQ=0, ACTIVE_LOW=0).
   rate_limit = 299 if lat_active else 0
   values = {
@@ -39,7 +39,7 @@ def create_steering_control(packer, apply_angle: float, lat_active: bool, counte
     "ANGLE_RATE_LIMIT_LOWER": -rate_limit,
     "E2E_ALIVE_1": 1,
     "E2E_ALIVE_2": 1,
-    "SET_ME_FF": 0xFF,
+    "SET_ME_FF": set_me_ff,
     "SET_ME_F": 0xF,
     "COUNTER": counter,
   }

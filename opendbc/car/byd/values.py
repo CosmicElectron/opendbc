@@ -1,4 +1,5 @@
-from dataclasses import dataclass, field
+import math
+from dataclasses import astuple, dataclass, field, replace
 from enum import IntFlag
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs
@@ -17,6 +18,7 @@ class BydFlags(IntFlag):
   ANGLE_CONTROL = 1
   EPS_ACK = 2            # standby needs REQ=0 / ACTIVE_LOW=0 ack
   LKS_HUD_CONTROL = 4    # bus-2 camera LKS toggle + 0x316 HUD hold
+  DOLPHIN = 8            # four wheel speeds in 0x1F0, engages with the car's cruise alone
 
 
 class CarControllerParams:
@@ -44,6 +46,8 @@ class CarControllerParams:
   WHEELSPEED_TO_KPH = 0.072           # 0.02 m/s/LSB, mirrored in byd.h
 
   def __init__(self, CP):
+    self.ANGLE_LIMITS = replace(self.ANGLE_LIMITS, STEER_ANGLE_MAX=SAFETY_PLATFORM_PARAMS[CP.carFingerprint].steer_angle_max)
+
     self.LOW_SPEED_RATE_BP = [0., 2.78, 5.56, 8.33]   # 0, 10, 20, 30 kph
     self.LOW_SPEED_RATE_V = [2., 2., 3., 5.]          # deg/20ms frame
     self.LOW_SPEED_TAU_BP = [0., 2.78, 5.56, 8.33]    # 0, 10, 20, 30 kph
@@ -78,6 +82,7 @@ class CarControllerParams:
 class BydSafetyFlags(IntFlag):
   LKS_ON = 2
   LONG_CONTROL = 4
+  ACC_ON_CAR_BUS = 8  # Dolphin only: 0x32D comes from the car instead of the camera
 
 
 @dataclass
@@ -94,7 +99,14 @@ class BydPlatformConfig(PlatformConfig):
   })
 
   def init(self):
-    self.flags |= BydFlags.ANGLE_CONTROL | BydFlags.EPS_ACK | BydFlags.LKS_HUD_CONTROL
+    self.flags |= BydFlags.ANGLE_CONTROL
+
+
+DOLPHIN_WHEELS = ("WHEELSPEED_FL", "WHEELSPEED_FR", "WHEELSPEED_BL", "WHEELSPEED_BR")
+
+# Stands for a value that nobody has measured on this car yet.
+# TODO(from-drive-log): replace every NOT_MEASURED below with a value from the first recorded drive.
+NOT_MEASURED = math.nan
 
 
 @dataclass(frozen=True)
@@ -107,6 +119,16 @@ class SafetyPlatformParams:
   accel_min: float  # m/s^2
   accel_max: float  # m/s^2
   safety_param: int  # high-byte platform bit, BYD_PARAM_PLATFORM_*
+  wheelspeed_to_kph: float
+  acc_bus: float = 2  # where 0x32D arrives while the relay is open: 2 from the camera, 0 from the car
+  steer_driver_override: float = CarControllerParams.STEER_DRIVER_OVERRIDE  # only the controller uses it
+  steer_driver_disengage: float = CarControllerParams.STEER_DRIVER_DISENGAGE
+  steer_set_me_ff: float = 0xFF  # byte 5 of the steering command, only the controller uses it
+
+  @property
+  def measured(self) -> bool:
+    """Only a car whose values are all known may be controlled."""
+    return not any(math.isnan(value) for value in astuple(self))
 
 
 SAFETY_PLATFORM_PARAMS: dict[str, SafetyPlatformParams] = {
@@ -117,6 +139,25 @@ SAFETY_PLATFORM_PARAMS: dict[str, SafetyPlatformParams] = {
     accel_min=-3.5,
     accel_max=2.0,
     safety_param=0x100,  # BYD_PARAM_PLATFORM_ATTO3, 1U << 8
+    wheelspeed_to_kph=CarControllerParams.WHEELSPEED_TO_KPH,
+  ),
+  # WIP: while one value is missing here, the car stays in dashcam mode and the controller sends nothing.
+  # The panda has its own copy in byd.h and refuses everything until that one is filled in too.
+  "BYD_DOLPHIN": SafetyPlatformParams(
+    wheelbase=2.70,
+    steer_ratio=NOT_MEASURED,  # TODO(from-drive-log)
+    steer_angle_max=NOT_MEASURED,  # TODO(from-drive-log): deg, begin with the largest angle its own camera asks for
+    accel_min=0.,
+    accel_max=0.,  # the car's own cruise control keeps the speed
+    safety_param=0x200,  # BYD_PARAM_PLATFORM_DOLPHIN, 1U << 9
+    wheelspeed_to_kph=NOT_MEASURED,  # TODO(from-drive-log)
+    acc_bus=NOT_MEASURED,  # TODO(from-drive-log)
+    # TODO(from-drive-log): the Atto 3's 22 and 100 are about 2.4 and 11 Nm, if the Dolphin's 0x1FC has the same unit
+    steer_driver_override=NOT_MEASURED,
+    steer_driver_disengage=NOT_MEASURED,
+    # TODO(from-drive-log): 0x64 in the only public frames of a Dolphin. They also differ from create_steering_control
+    # while nobody steers: STEER_REQ_ACTIVE_LOW is 0 and the rate limits stay at +/-300.
+    steer_set_me_ff=NOT_MEASURED,
   ),
 }
 
@@ -125,6 +166,14 @@ class CAR(Platforms):
   BYD_ATTO_3 = BydPlatformConfig(
     [BydCarDocs("BYD Atto 3 2022-25")],
     CarSpecs(wheelbase=2.72, steerRatio=17.5),
+    flags=BydFlags.EPS_ACK | BydFlags.LKS_HUD_CONTROL,
+  )
+  # TODO(from-drive-log): there is no entry in fingerprints.py yet, so no car can be recognized as this one.
+  BYD_DOLPHIN = BydPlatformConfig(
+    [BydCarDocs("BYD Dolphin Premium 2025")],
+    CarSpecs(wheelbase=SAFETY_PLATFORM_PARAMS["BYD_DOLPHIN"].wheelbase, steerRatio=SAFETY_PLATFORM_PARAMS["BYD_DOLPHIN"].steer_ratio),
+    dbc_dict={Bus.pt: 'byd_dolphin'},  # TODO(from-drive-log): does it have radar tracks on bus 1?
+    flags=BydFlags.DOLPHIN,  # TODO(from-drive-log): EPS_ACK as well, if 0x1FC shows the same standby as on the Atto 3
   )
 
 

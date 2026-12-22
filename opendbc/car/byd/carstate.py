@@ -18,7 +18,7 @@ _BUTTON_FRAME = (
 )
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.byd.values import DBC, CarControllerParams as CCP
+from opendbc.car.byd.values import BydFlags, DBC, DOLPHIN_WHEELS, SAFETY_PLATFORM_PARAMS, CarControllerParams as CCP
 from opendbc.car.interfaces import CarStateBase
 
 GearShifter = structs.CarState.GearShifter
@@ -41,6 +41,7 @@ class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
     self.CCP = CCP(CP)
+    self.platform = SAFETY_PLATFORM_PARAMS[CP.carFingerprint]
     self.lkas_hud = {}
     self.disengage_frames = 0
     self.eps_engaged = True
@@ -68,24 +69,28 @@ class CarState(CarStateBase):
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
+    cp_acc = cp if self.platform.acc_bus == 0 else cp_cam
     ret = structs.CarState()
 
     # speed
-    speed_kph = cp.vl["WHEELSPEED_CLEAN"]["WHEELSPEED_CLEAN"]
+    if self.CP.flags & BydFlags.DOLPHIN:
+      speed_kph = sum(cp.vl["WHEELSPEED_CLEAN"][wheel] for wheel in DOLPHIN_WHEELS) / 4 * self.platform.wheelspeed_to_kph
+    else:
+      speed_kph = cp.vl["WHEELSPEED_CLEAN"]["WHEELSPEED_CLEAN"]
     ret.vEgoRaw = speed_kph * CV.KPH_TO_MS
     ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = speed_kph < 0.1
+    ret.standstill = speed_kph == 0 if self.CP.flags & BydFlags.DOLPHIN else speed_kph < 0.1  # as in byd_rx_hook
     ret.vEgoCluster = ret.vEgo
 
     # steering wheel
     ret.steeringAngleDeg = cp.vl["STEER_MODULE_2"]["STEER_ANGLE_2"]
     ret.steeringTorque = cp.vl["STEERING_TORQUE"]["DRIVER_TORQUE"]
     ret.steeringTorqueEps = cp.vl["STEER_MODULE_2"]["DRIVER_EPS_TORQUE"]
-    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > CCP.STEER_DRIVER_OVERRIDE, 5)
+    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.platform.steer_driver_override, 5)
 
     # Debounce per STEERING_TORQUE frame to match byd_rx_hook.
     for driver_torque in cp.vl_all["STEERING_TORQUE"]["DRIVER_TORQUE"]:
-      if abs(driver_torque) > CCP.STEER_DRIVER_DISENGAGE:
+      if abs(driver_torque) > self.platform.steer_driver_disengage:
         self.disengage_frames = min(self.disengage_frames + 1, CCP.STEER_DRIVER_DISENGAGE_FRAMES)
       else:
         self.disengage_frames = 0
@@ -99,15 +104,16 @@ class CarState(CarStateBase):
       self.eps_idle = (not self.eps_engaged) and (not self.eps_standby)
       self.eps_target_angle = cp.vl["STEERING_TORQUE"]["TARGET_ANGLE"]
 
-    acc_state = int(cp_cam.vl["ACC_HUD_ADAS"]["ACC_STATE"])
+    acc_state = int(cp_acc.vl["ACC_HUD_ADAS"]["ACC_STATE"])
     self.camera_acc_state = acc_state
-    self.acc_hud_stock = copy.copy(cp_cam.vl["ACC_HUD_ADAS"])
+    self.acc_hud_stock = copy.copy(cp_acc.vl["ACC_HUD_ADAS"])
     self.camera_lkas_state = int(cp_cam.vl["LKAS_HUD_ADAS"]["LKAS_STATE"])
 
     # LKS latch from bus 0 only (ignore bus 2 spoofs).
     self.lks_btn_rising = False
     for btn in cp.vl_all["PCM_BUTTONS"]["LKAS_ON_BTN"]:
-      pressed = bool(btn)
+      # the Dolphin engages with its cruise alone, so this button does nothing there
+      pressed = bool(btn) and bool(self.CP.flags & BydFlags.LKS_HUD_CONTROL)
       if pressed and not self.lks_btn_last:
         self.lks_enabled = not self.lks_enabled
         self.lks_btn_rising = True
@@ -165,10 +171,10 @@ class CarState(CarStateBase):
     ret.rightBlindspot = (cp.vl["BSD_RADAR"]["RIGHT_APPROACH"] != 0) or bool(cp.vl["BSD_RADAR"]["RCTA_RIGHT"])
 
     # PCW: 0x36 FCW; 0x83/0x82 AEB. Also hard ACCEL_CMD while ACC not active.
-    pcw = int(cp_cam.vl["PCW_ADAS"]["PCW_STATE"])
+    pcw = int(cp_acc.vl["PCW_ADAS"]["PCW_STATE"])
     ret.stockFcw = pcw == 0x36
-    self.acc_cmd_stock = copy.copy(cp_cam.vl["ACC_CMD"])
-    hard_acc = acc_state not in (3, 5) and cp_cam.vl["ACC_CMD"]["ACCEL_CMD"] < self.CCP.STOCK_AEB_ACCEL
+    self.acc_cmd_stock = copy.copy(cp_acc.vl["ACC_CMD"])
+    hard_acc = acc_state not in (3, 5) and cp_acc.vl["ACC_CMD"]["ACCEL_CMD"] < self.CCP.STOCK_AEB_ACCEL
     ret.stockAeb = pcw in (0x83, 0x82) or hard_acc
 
     # doors / belt
@@ -204,8 +210,8 @@ class CarState(CarStateBase):
       ret.cruiseState.speed = 0
       ret.cruiseState.standstill = False
     else:
-      ret.cruiseState.standstill = bool(cp_cam.vl["ACC_CMD"]["STANDSTILL_STATE"])
-      ret.cruiseState.speed = cp_cam.vl["ACC_HUD_ADAS"]["SET_SPEED"] * CV.KPH_TO_MS
+      ret.cruiseState.standstill = bool(cp_acc.vl["ACC_CMD"]["STANDSTILL_STATE"])
+      ret.cruiseState.speed = cp_acc.vl["ACC_HUD_ADAS"]["SET_SPEED"] * CV.KPH_TO_MS
       ret.cruiseState.enabled = cruise_enabled(acc_state, self.lks_enabled)
 
     self.lkas_hud = copy.copy(cp_cam.vl["LKAS_HUD_ADAS"])

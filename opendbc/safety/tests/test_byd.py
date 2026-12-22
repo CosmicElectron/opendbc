@@ -40,6 +40,7 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   CAM_BUS = 2
 
   STEER_ANGLE_MAX = 390  # deg, EPS fault limit
+  STEER_DRIVER_DISENGAGE = CarControllerParams.STEER_DRIVER_DISENGAGE
   DEG_TO_CAN = 10
 
   # Real time limits
@@ -64,8 +65,9 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._tx(self._angle_cmd_msg(391, True)))
 
   def test_platform_bit_unknown_denies_steer(self):
-    self._reinit_with_param(int(BydSafetyFlags.LKS_ON) | 0x200)
-    self.assertFalse(self._tx(self._angle_cmd_msg(50, True)))
+    for platform in (0x300, 0x400):  # 0x300 is an Atto 3 and a Dolphin at once
+      self._reinit_with_param(int(BydSafetyFlags.LKS_ON) | platform)
+      self.assertFalse(self._tx(self._angle_cmd_msg(50, True)))
 
   def test_platform_bit_atto3_explicit(self):
     atto = int(SAFETY_PLATFORM_PARAMS["BYD_ATTO_3"].safety_param)
@@ -239,7 +241,7 @@ class TestBydSafety(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     # BYD disengages when the driver holds the wheel against angle control. The EPS measurement
     # is attenuated too far to see that, so this reads column torque and debounces it.
     frames = CarControllerParams.STEER_DRIVER_DISENGAGE_FRAMES
-    threshold = CarControllerParams.STEER_DRIVER_DISENGAGE
+    threshold = self.STEER_DRIVER_DISENGAGE
     for sign in (-1, 1):
       for torque in (threshold, threshold + 0.1, threshold + 5):
         should_disengage = torque > threshold
@@ -651,8 +653,9 @@ class TestBydLongitudinalSafety(TestBydSafety, common.LongitudinalAccelSafetyTes
     pass
 
   def test_platform_bit_unknown_denies_accel(self):
-    self._reinit_with_param(int(BydSafetyFlags.LKS_ON | BydSafetyFlags.LONG_CONTROL) | 0x200)
-    self.assertFalse(self._tx(self._accel_msg(0.0)))
+    for platform in (0x300, 0x400):
+      self._reinit_with_param(int(BydSafetyFlags.LKS_ON | BydSafetyFlags.LONG_CONTROL) | platform)
+      self.assertFalse(self._tx(self._accel_msg(0.0)))
 
   def test_lks_button_on_camera_bus_does_not_toggle(self):
     self._arm(2, 0)
