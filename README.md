@@ -1,3 +1,8 @@
+> [!WARNING]
+> **Work in progress, do not install.** This branch prepares a port for the BYD Dolphin. Nobody has recorded a drive of
+> this car yet, so its constants are missing (`TODO(from-drive-log)`), and nothing here can or should control a Dolphin.
+> It starts from the open Atto 3 port, [commaai/opendbc#3880](https://github.com/commaai/opendbc/pull/3880).
+
 <div align="center" style="text-align: center;">
 
 <h1>opendbc</h1>

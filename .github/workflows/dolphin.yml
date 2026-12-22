@@ -1,0 +1,34 @@
+# Fork only: runs the usual checks on the dolphin-* branches. Drop this commit before sending anything upstream.
+name: dolphin
+
+on:
+  push:
+    branches:
+      - 'dolphin-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ./test.sh
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./test.sh
+
+  safety_tests:
+    name: safety
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./opendbc/safety/tests/test.sh
+
+  mutation:
+    name: mutation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - run: source setup.sh && python opendbc/safety/tests/mutation.py
