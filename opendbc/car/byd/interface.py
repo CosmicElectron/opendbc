@@ -76,8 +76,8 @@ class CarInterface(CarInterfaceBase):
     ret.hudLeadShading = True
 
     ret.steerControlType = structs.CarParams.SteerControlType.angle
-    ret.steerActuatorDelay = 0.25
-    ret.steerLimitTimer = 0.4
+    ret.steerActuatorDelay = 0.25  # TODO(from-drive-log): the Atto 3's, see DOLPHIN_UNCONFIRMED
+    ret.steerLimitTimer = 0.4  # how long the steering may stay at its limit before openpilot warns
     ret.longitudinalActuatorDelay = 0.5
 
     ret.radarUnavailable = Bus.radar not in DBC[candidate]

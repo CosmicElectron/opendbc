@@ -12,6 +12,7 @@ from opendbc.can.dbc import DBC as CANDefine
 from opendbc.can.packer import CANPacker
 from opendbc.can.parser import CANParser
 from opendbc.car import Bus, CanData, gen_empty_fingerprint, structs
+from opendbc.car.byd.bydcan import create_steering_control
 from opendbc.car.byd.carstate import CarState
 from opendbc.car.byd.fingerprints import FW_VERSIONS
 from opendbc.car.byd.interface import CarInterface
@@ -122,6 +123,39 @@ class TestDolphinNotMeasured(unittest.TestCase):
     self.assertTrue(math.isfinite(VehicleModel(CP).calc_curvature(0.1, 20., 0.)))
 
 
+def assert_short_presses_count(test, CI, packer, platform):
+  """openpilot is late and gets several messages at once. The panda has seen each of them, and is off already."""
+  def update(name, *values):
+    return CI.update([(1, [CanData(*packer.make_can_msg(name, 0, v)) for v in values])])
+
+  dolphin = platform is not SAFETY_PLATFORM_PARAMS["BYD_ATTO_3"]
+  for name, on, get, counts in (
+    ("PEDAL", {"BRAKE_PEDAL": 0.01}, lambda CS: CS.brakePressed, dolphin),  # the Atto 3's port doesn't look at it
+    ("DRIVE_STATE", {"BRAKE_PRESSED": 1}, lambda CS: CS.brakePressed, True),
+    ("PEDAL", {"GAS_PEDAL": 0.01}, lambda CS: CS.gasPressed, True),
+  ):
+    with test.subTest(name=name, on=on):
+      test.assertFalse(get(update(name, {}, {})))
+      test.assertEqual(counts, get(update(name, {}, on, {})))
+      test.assertFalse(get(update(name, {})))
+      test.assertEqual(counts, get(update(name, on)))
+      test.assertEqual(counts, get(update(name)), "nothing new, so it is still pressed")
+      test.assertFalse(get(update(name, {})))
+
+  high, low = ({"DRIVER_TORQUE": platform.steer_driver_disengage * x} for x in (1.1, 0.5))
+  for frames, disengaged in (((high,) * 4 + (low,), False), ((high,) * 5 + (low,), True), ((low,), False), ((high,) * 5, True), ((), True), ((low,), False)):
+    test.assertEqual(disengaged, update("STEERING_TORQUE", *frames).steeringDisengage, len(frames))
+
+
+class TestAtto3(unittest.TestCase):
+  """What the Dolphin's port has changed for the Atto 3 as well."""
+
+  def test_short_presses_between_two_updates(self):
+    CI = CarInterface(CarInterface.get_non_essential_params(CAR.BYD_ATTO_3))
+    CI.update([])
+    assert_short_presses_count(self, CI, CANPacker(DBC[CAR.BYD_ATTO_3][Bus.pt]), SAFETY_PLATFORM_PARAMS["BYD_ATTO_3"])
+
+
 class TestDolphin(unittest.TestCase):
   """Drives a simulated Dolphin with made-up constants. The panda has to accept every message openpilot sends."""
   PLATFORM = PRETEND
@@ -154,6 +188,7 @@ class TestDolphin(unittest.TestCase):
     self.acc_state = 3
     self.lane_keeping_button = 0
     self.enabled = self.cruise_before = False
+    self.follows = True  # what the steering unit says about openpilot's commands
     self.last_command: float | None = None
     self.sent = Counter()
     self.silent: set[str] = set()  # messages that don't arrive
@@ -166,7 +201,7 @@ class TestDolphin(unittest.TestCase):
     yield 0, "STEER_MODULE_2", {"STEER_ANGLE_2": self.angle}
     if self.frame % 2 == 0:
       yield 0, "WHEELSPEED_CLEAN", dict.fromkeys(DOLPHIN_WHEELS, self.speed * 3.6 / self.PLATFORM.wheelspeed_to_kph)
-      yield 0, "STEERING_TORQUE", {"DRIVER_TORQUE": self.driver_torque}
+      yield 0, "STEERING_TORQUE", {"DRIVER_TORQUE": self.driver_torque, "LKS_PREPARED": not self.follows}
       yield 0, "DRIVE_STATE", {"GEAR": 4}
       yield 0, "PEDAL", {"BRAKE_PEDAL": self.brake / 100}
       yield acc_bus, "ACC_HUD_ADAS", {"ACC_STATE": self.acc_state, "SET_SPEED": 100}
@@ -317,12 +352,12 @@ class TestDolphin(unittest.TestCase):
     # 60 ms until openpilot knows and asks for nothing, 40 ms of that, and then it steers again
     for _ in range(12):
       CS, _ = self.step(target, may_refuse=True, **kwargs)
-      self.assertFalse(CS.steerFaultTemporary)
+      self.assertFalse(CS.steerFaultTemporary and self.follows)
     self.assertTrue(self.enabled)
     assert self.last_command is not None, "it doesn't steer again"
     for _ in range(50):
       CS, _ = self.step(target, **kwargs)
-      self.assertFalse(CS.steerFaultTemporary)
+      self.assertFalse(CS.steerFaultTemporary and self.follows)
 
   def test_recovers_when_the_panda_ends_steering(self):
     # The cruise is off for one message, and openpilot doesn't get that one. A hand holds the wheel a bit away from the command.
@@ -334,9 +369,7 @@ class TestDolphin(unittest.TestCase):
         for _ in range(100):
           self.step(target, driver_steers=True)
         self.assertTrue(self.last_command is not None)
-        assert isinstance(self.CI.CS, CarState)
-        if not follows:
-          self.CI.CS.eps_engaged = False
+        self.follows = follows
         self.only_panda_sees = {"ACC_HUD_ADAS": {"ACC_STATE": 2}}
         for _ in range(2):
           self.step(target, driver_steers=True, may_refuse=True)
@@ -360,25 +393,39 @@ class TestDolphin(unittest.TestCase):
         self._assert_recovers(target)
         self.assertGreater(self.sent[STEERING_MODULE_ADAS, "refused"], 0, "the panda never minded")
 
+  def test_warns_while_the_panda_keeps_refusing(self):
+    # It starts again after each refusal, but doesn't forget that the steering unit hasn't followed for a while
+    self.speed = 15.
+    for _ in range(100):
+      self.step(target=3)
+    self.follows = False
+    warned = False
+    for _ in range(100):
+      self.safety.set_controls_allowed(False)
+      warned |= self.step(target=3, may_refuse=True)[0].steerFaultTemporary
+    self.assertTrue(warned)
+    self.assertGreater(self.sent[STEERING_MODULE_ADAS, "refused"], 10)
+
   def test_starts_after_a_gap_in_the_wheel_angle(self):
-    # the panda wants to see the wheel for a while before it accepts a start, and the controller doesn't know that
-    for gap in (3, 6, 7, 9):
-      with self.subTest(gap=gap):
+    # The panda wants to see the wheel for a while before it accepts a start, and the controller doesn't know that.
+    # The angle is missing shortly before openpilot starts, or in the middle of it.
+    refused = Counter()
+    for gap, begin in itertools.product((3, 6, 7, 9), range(-6, 6)):
+      with self.subTest(gap=gap, begin=begin):
         self._restart()
-        self.speed, self.acc_state = 15., 2
-        for _ in range(100):
-          self.step()
-        self.silent = {"STEER_MODULE_2"}
-        for _ in range(gap):
-          self.step()
-        self.silent = set()
-        self.acc_state = 3
-        for _ in range(20):
-          CS, _ = self.step(target=5, may_refuse=True)
+        self.speed = 15.
+        for i in range(-100, 30):
+          self.acc_state = 3 if i >= 0 else 2
+          self.silent = {"STEER_MODULE_2"} if begin <= i < begin + gap else set()
+          CS, _ = self.step(target=5 if i >= 0 else 0, may_refuse=True)
           self.assertFalse(CS.steerFaultTemporary)
         assert self.last_command is not None, "it never started"
+        refused[gap] += self.sent[STEERING_MODULE_ADAS, "refused"]
         for _ in range(100):
           self.step(target=5)
+    self.assertEqual(0, refused[3])
+    for gap in (6, 7, 9):
+      self.assertGreater(refused[gap], 0, "the panda never minded")
 
   def test_refusals_are_no_fault_of_the_bus(self):
     # Only a few messages come back, so their counter jumps. openpilot must not take that for a broken connection.
@@ -394,11 +441,12 @@ class TestDolphin(unittest.TestCase):
 
     # a message without a request to steer says nothing about steering, and neither does somebody else's
     assert isinstance(self.CI.CS, CarState)
-    for name, values, bus in (("STEERING_MODULE_ADAS", {"STEER_REQ": 0}, REFUSED_BY_PANDA), ("STEERING_MODULE_ADAS", {"STEER_REQ": 1}, 128),
-                              ("STEERING_MODULE_ADAS", {"STEER_REQ": 1}, 2), ("LKAS_HUD_ADAS", {}, REFUSED_BY_PANDA)):
-      addr, dat, _ = self.packer.make_can_msg(name, 0, values)
+    steer, idle = (create_steering_control(self.packer, 5., steering, 0, False, 0x64) for steering in (True, False))
+    display = self.packer.make_can_msg("LKAS_HUD_ADAS", 0, {})
+    for (addr, dat, _), bus, counts in ((idle, REFUSED_BY_PANDA, False), (steer, 128, False), (steer, 2, False), (display, REFUSED_BY_PANDA, False),
+                                        (steer, REFUSED_BY_PANDA, True)):
       self.CI.update([(self.frame, [CanData(addr, dat, bus)])])
-      self.assertFalse(self.CI.CS.steer_refused, (name, values, bus))
+      self.assertEqual(counts, self.CI.CS.steer_refused, (hex(addr), dat.hex(), bus))
 
   def test_speed_jumps_at_the_limit(self):
     # a bump, or wheel speeds that didn't arrive for a moment. The largest angle for the speed is suddenly smaller
@@ -417,26 +465,7 @@ class TestDolphin(unittest.TestCase):
         self.assertAlmostEqual(self._reach(), self.last_command, delta=0.3)
 
   def test_short_presses_between_two_updates(self):
-    # openpilot is late and gets several messages at once. The panda has seen each of them, and is off already
-    def update(name, *values):
-      return self.CI.update([(self.frame, [CanData(*self.packer.make_can_msg(name, 0, v)) for v in values])])
-
-    for name, off, on, get in (
-      ("PEDAL", {}, {"BRAKE_PEDAL": 0.01}, lambda CS: CS.brakePressed),
-      ("DRIVE_STATE", {}, {"BRAKE_PRESSED": 1}, lambda CS: CS.brakePressed),
-      ("PEDAL", {}, {"GAS_PEDAL": 0.01}, lambda CS: CS.gasPressed),
-    ):
-      with self.subTest(name=name, on=on):
-        self.assertFalse(get(update(name, off, off)))
-        self.assertTrue(get(update(name, off, on, off)))
-        self.assertFalse(get(update(name, off)))
-        self.assertTrue(get(update(name, on)))
-        self.assertTrue(get(update(name)), "nothing new, so it is still pressed")
-        self.assertFalse(get(update(name, off)))
-
-    high, low = ({"DRIVER_TORQUE": self.PLATFORM.steer_driver_disengage * x} for x in (1.1, 0.5))
-    for frames, disengaged in (((high,) * 4 + (low,), False), ((high,) * 5 + (low,), True), ((low,), False), ((high,) * 5, True), ((), True), ((low,), False)):
-      self.assertEqual(disengaged, update("STEERING_TORQUE", *frames).steeringDisengage, len(frames))
+    assert_short_presses_count(self, self.CI, self.packer, self.PLATFORM)
 
   def test_driver_and_openpilot(self):
     # both at the wheel, with cruise and brake going on and off

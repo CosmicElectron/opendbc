@@ -157,9 +157,9 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
     return self._pedal_msg(brake=int(brake))  # the lightest press there is
 
   def _pcm_status_msg(self, enable):
-    return self._acc_state_msg(3 if enable else 0)
+    return self._cruise_state_msg(3 if enable else 0)
 
-  def _acc_state_msg(self, state, bus=None):
+  def _cruise_state_msg(self, state, bus=None):
     return self.packer.make_can_msg_safety("ACC_HUD_ADAS", self.ACC_BUS if bus is None else bus, {"ACC_STATE": state})
 
   def _angle_cmd_msg(self, angle, enabled, increment_timer=True):
@@ -273,16 +273,16 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
   def test_acc_states_gate_controls(self):
     for state in range(8):
       with self.subTest(state=state):
-        self.assertTrue(self._rx(self._acc_state_msg(0)))
-        self.assertTrue(self._rx(self._acc_state_msg(state)))
+        self.assertTrue(self._rx(self._cruise_state_msg(0)))
+        self.assertTrue(self._rx(self._cruise_state_msg(state)))
         self.assertEqual(state in (3, 5), self.safety.get_controls_allowed())
 
   def test_acc_state_on_the_other_bus_is_ignored(self):
     other = 2 - self.ACC_BUS
-    self._rx(self._acc_state_msg(3, other))
+    self._rx(self._cruise_state_msg(3, other))
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertTrue(self._rx(self._pcm_status_msg(True)))
-    self._rx(self._acc_state_msg(0, other))
+    self._rx(self._cruise_state_msg(0, other))
     self.assertTrue(self.safety.get_controls_allowed())
 
   def test_vehicle_speed_measurements(self):
@@ -421,6 +421,12 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
       self.safety.set_timer(now)
       self.assertTrue(self._rx(self._angle_meas_msg(0)))
 
+    def everything_else_after(us):
+      self.safety.set_timer(now + us)
+      for msg in (self._speed_msg(0), self._driver_torque_msg(0), self._pedal_msg(), self._brake_switch_msg(False), self._cruise_state_msg(3),
+                  self._lkas_hud_msg(1)):
+        self.assertTrue(self._rx(msg))
+
     # The whole test stays below the number of messages that the shared checks allow in 250 ms, or they would refuse the rest.
     for silence, fresh in ((60000, True), (60001, False)):
       with self.subTest(silence=silence):
@@ -439,7 +445,7 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
         self.assertTrue(self._tx(steer))
 
         # not with an old angle. That only counts for the start: for the rest there are the shared checks of all messages.
-        self.safety.set_timer(now + silence)
+        everything_else_after(silence)
         self.assertTrue(self._tx(steer))
         self.assertTrue(self._tx(idle))
         self.assertEqual(fresh, self._tx(steer))

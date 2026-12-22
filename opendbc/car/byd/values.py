@@ -18,7 +18,7 @@ class BydFlags(IntFlag):
   ANGLE_CONTROL = 1
   EPS_ACK = 2            # standby needs REQ=0 / ACTIVE_LOW=0 ack
   LKS_HUD_CONTROL = 4    # bus-2 camera LKS toggle + 0x316 HUD hold
-  DOLPHIN = 8            # four wheel speeds in 0x1F0, engages with the car's cruise alone
+  DOLPHIN = 16           # four wheel speeds in 0x1F0, engages with the car's cruise alone. 8 is taken in sunnypilot's port
 
 
 class CarControllerParams:
@@ -165,6 +165,10 @@ DOLPHIN_UNCONFIRMED = (
   "what the car's own lane keeping does when openpilot starts, and right after the driver has switched it off",
   # The Seal's camera ends cruise, lane keeping and AEB if 0x1FC doesn't follow the camera's own commands.
   "whether the camera needs a changed copy of 0x1FC while openpilot steers",
+  # dolphin-record also goes by 0x11F, safety/ignition.h only by 0x055. The Seal doesn't have that message.
+  "the device notices that the car is on: by the harness's wire, or by 0x055, whose byte 4 is 0x82 then",
+  # interface.py has the Atto 3's. openpilot begins with it, then it measures the delay by itself.
+  "steerActuatorDelay: how much later the wheel follows a command",
 )
 
 
@@ -219,6 +223,7 @@ class CAR(Platforms):
   # TODO(from-drive-log): there is no entry in fingerprints.py yet, so no car can be recognized as this one. Enter every
   # control unit that answered in the first drive, not only some of them: see has_exact_firmware. The branch for that drive,
   # dolphin-record, asks at all addresses from 0x700 to 0x7F7. This one only asks at those that are entered.
+  # The CAN fingerprint stays out: the messages of related BYDs are too much alike, and updates over the air change them.
   BYD_DOLPHIN = BydPlatformConfig(
     [BydCarDocs("BYD Dolphin Premium 2025")],
     # The placeholders are those of a car that opendbc doesn't know (mock/values.py). openpilot calculates with them even
