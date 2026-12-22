@@ -51,6 +51,33 @@ class TestBydMatching(unittest.TestCase):
     self.assertEqual((True, {CAR.BYD_ATTO_3}), match_fw_to_car(fw, "0" * 17))
     self.assertFalse(get_params(fw).dashcamOnly)
 
+  def test_every_unit_has_to_answer(self):
+    # the shared code lets an Atto 3 pass without its camera, and any car without its airbag unit
+    units = list(FW_VERSIONS[CAR.BYD_ATTO_3])
+    for unit in units:
+      with self.subTest(unit=unit):
+        self.assertTrue(get_params(car_fw([u for u in units if u != unit])).dashcamOnly)
+
+  def test_every_answer_has_to_be_listed(self):
+    units = list(FW_VERSIONS[CAR.BYD_ATTO_3])
+    another = [(units[0][0], 0x799, None)]  # a unit that the Atto 3 doesn't have
+    for fw in (car_fw(another, UNKNOWN), *(car_fw([unit], UNKNOWN) for unit in units)):
+      with self.subTest(address=hex(fw[0].address)):
+        self.assertTrue(get_params(car_fw(units) + fw).dashcamOnly)
+        # other brands' queries, and those that are only logged, don't count
+        for other in (dict(brand="toyota"), dict(brand="byd", logging=True)):
+          for unit in fw:
+            for name, value in other.items():
+              setattr(unit, name, value)
+          self.assertFalse(get_params(car_fw(units) + fw).dashcamOnly)
+
+  def test_every_listed_version(self):
+    listed = FW_VERSIONS[CAR.BYD_ATTO_3]
+    for unit, versions in listed.items():
+      for version in versions:
+        fw = car_fw([u for u in listed if u != unit]) + car_fw([unit], version)
+        self.assertFalse(get_params(fw).dashcamOnly)
+
   def test_forced_fingerprint(self):
     # FINGERPRINT=BYD_ATTO_3 skips the firmware queries
     self.assertTrue(get_params([]).dashcamOnly)

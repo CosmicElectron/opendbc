@@ -1,16 +1,20 @@
 from opendbc.car import Bus, get_safety_config, structs
-from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car_exact
+from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.interfaces import CarInterfaceBase, PandaSafetyTxTestCase
 from opendbc.car.byd.carcontroller import CarController
 from opendbc.car.byd.carstate import CarState
+from opendbc.car.byd.fingerprints import FW_VERSIONS
 from opendbc.car.byd.radar_interface import RadarInterface
 from opendbc.car.byd.values import BydFlags, BydSafetyFlags, DBC, DOLPHIN_WHEELS, SAFETY_PLATFORM_PARAMS
 
 
 def has_exact_firmware(candidate, car_fw) -> bool:
-  """Whether all of the car's control units are in the list. The shared matching code also accepts a car that has only
-  two of them in common with it. BYD uses the same units in several models, so that is not enough to control one."""
-  return candidate in match_fw_to_car_exact(build_fw_dict(car_fw, filter_brand="byd"), match_brand="byd", log=False)
+  """Whether the car has exactly the control units in the list: every one has answered, with a version that is listed, and
+  no other one has. The shared matching code needs less, two units in common can be enough for it. BYD uses the same units
+  in several models, so that doesn't tell which car this is."""
+  listed = {(addr, sub_addr): set(versions) for (_, addr, sub_addr), versions in FW_VERSIONS.get(candidate, {}).items()}
+  found = build_fw_dict(car_fw, filter_brand="byd")
+  return bool(listed) and found.keys() == listed.keys() and all(found[unit] <= listed[unit] for unit in listed)
 
 
 class CarInterface(CarInterfaceBase):
