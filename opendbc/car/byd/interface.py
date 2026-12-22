@@ -1,9 +1,16 @@
 from opendbc.car import Bus, get_safety_config, structs
+from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car_exact
 from opendbc.car.interfaces import CarInterfaceBase, PandaSafetyTxTestCase
 from opendbc.car.byd.carcontroller import CarController
 from opendbc.car.byd.carstate import CarState
 from opendbc.car.byd.radar_interface import RadarInterface
 from opendbc.car.byd.values import BydSafetyFlags, DBC, SAFETY_PLATFORM_PARAMS
+
+
+def has_exact_firmware(candidate, car_fw) -> bool:
+  """Whether all of the car's control units are in the list. The shared matching code also accepts a car that has only
+  two of them in common with it. BYD uses the same units in several models, so that is not enough to control one."""
+  return candidate in match_fw_to_car_exact(build_fw_dict(car_fw, filter_brand="byd"), match_brand="byd", log=False)
 
 
 class CarInterface(CarInterfaceBase):
@@ -50,7 +57,7 @@ class CarInterface(CarInterfaceBase):
     safety_param = int(BydSafetyFlags.LKS_ON) | SAFETY_PLATFORM_PARAMS[candidate].safety_param
     ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.byd, safety_param)]
 
-    ret.dashcamOnly = False
+    ret.dashcamOnly = not docs and not has_exact_firmware(candidate, car_fw)
     ret.hudLaneFromModel = True
     ret.hudLeadShading = True
 

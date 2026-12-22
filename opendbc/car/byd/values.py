@@ -1,11 +1,10 @@
 from dataclasses import dataclass, field
-from enum import IntFlag, StrEnum
+from enum import IntFlag
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs
 from opendbc.car.lateral import AngleSteeringLimitsVM, ISO_LATERAL_ACCEL
 from opendbc.car.docs_definitions import CarDocs, CarHarness, CarParts
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
-from opendbc.car.vin import Vin
 
 Ecu = structs.CarParams.Ecu
 
@@ -81,17 +80,6 @@ class BydSafetyFlags(IntFlag):
   LONG_CONTROL = 4
 
 
-class WMI(StrEnum):
-  BYD_AUTO = "LGX"  # BYD Auto Co., Ltd. (Shenzhen)
-
-
-class ModelYear(StrEnum):
-  N_2022 = "N"
-  P_2023 = "P"
-  R_2024 = "R"
-  S_2025 = "S"
-
-
 @dataclass
 class BydCarDocs(CarDocs):
   package: str = "All"
@@ -104,8 +92,6 @@ class BydPlatformConfig(PlatformConfig):
     Bus.pt: 'byd_atto3',
     Bus.radar: 'byd_radar_fd',
   })
-  wmis: set[WMI] = field(default_factory=set)
-  years: set[ModelYear] = field(default_factory=set)
 
   def init(self):
     self.flags |= BydFlags.ANGLE_CONTROL | BydFlags.EPS_ACK | BydFlags.LKS_HUD_CONTROL
@@ -139,28 +125,10 @@ class CAR(Platforms):
   BYD_ATTO_3 = BydPlatformConfig(
     [BydCarDocs("BYD Atto 3 2022-25")],
     CarSpecs(wheelbase=2.72, steerRatio=17.5),
-    wmis={WMI.BYD_AUTO},
-    years={ModelYear.N_2022, ModelYear.P_2023, ModelYear.R_2024, ModelYear.S_2025},
   )
 
 
-def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str]:
-  # BYD Atto 3 VIN: LGX (WMI) + <VDS> + <year><plant><seq> (VIS).
-  # TODO: currently we only match on WMI + model year
-  vin_obj = Vin(vin)
-  year = vin_obj.vis[:1]
-
-  candidates = set()
-  for platform in CAR:
-    config = platform.config
-    if not isinstance(config, BydPlatformConfig):
-      continue
-    if vin_obj.wmi in config.wmis and year in config.years:
-      candidates.add(platform)
-
-  return {str(c) for c in candidates}
-
-
+# There is no matching by VIN: BYD uses the same model code (CE4CB) for the Atto 3, the Dolphin and the Yuan Up.
 FW_QUERY_CONFIG = FwQueryConfig(
   requests=[
     # BYD rejects MANUFACTURER_SOFTWARE_VERSION (0xF188). F195 is 6 raw bytes.
@@ -172,7 +140,6 @@ FW_QUERY_CONFIG = FwQueryConfig(
   ],
   non_essential_ecus={Ecu.fwdCamera: [CAR.BYD_ATTO_3]},
   fw_version_regex=rb"[\x00-\xff]{6}",
-  match_fw_to_car_fuzzy=match_fw_to_car_fuzzy,
 )
 
 
