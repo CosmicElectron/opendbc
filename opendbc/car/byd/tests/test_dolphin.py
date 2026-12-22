@@ -12,6 +12,7 @@ from opendbc.can.dbc import DBC as CANDefine
 from opendbc.can.packer import CANPacker
 from opendbc.can.parser import CANParser
 from opendbc.car import Bus, CanData, gen_empty_fingerprint, structs
+from opendbc.car.byd.carstate import CarState
 from opendbc.car.byd.fingerprints import FW_VERSIONS
 from opendbc.car.byd.interface import CarInterface
 from opendbc.car.byd.values import CAR, DBC, DOLPHIN, DOLPHIN_WHEELS, SAFETY_PLATFORM_PARAMS, BydSafetyFlags, CarControllerParams
@@ -152,7 +153,7 @@ class TestDolphin(unittest.TestCase):
     self.acc_state = 3
     self.lane_keeping_button = 0
     self.enabled = self.cruise_before = False
-    self.last_command = None
+    self.last_command: float | None = None
     self.sent = Counter()
 
   def _car_messages(self):
@@ -273,7 +274,7 @@ class TestDolphin(unittest.TestCase):
           _, steer = self.step(target=sign * 300, driver_steers=True)
           if self.last_command is not None:
             started_at = self.angle
-        self.assertTrue(started_at is not None)
+        assert started_at is not None, "it never started"
         self.assertLessEqual(abs(started_at), self._reach())
         self.assertGreater(abs(started_at), self._reach() - 5)  # and not much later
         for _ in range(200):
@@ -286,6 +287,7 @@ class TestDolphin(unittest.TestCase):
       self.speed = speed
       for _ in range(500):
         self.step(target=300)
+      assert self.last_command is not None, "it let go"
       self.assertAlmostEqual(self._reach(), self.last_command, delta=0.1)
       for _ in range(50):
         self.angle = self._reach() + 10
@@ -370,6 +372,7 @@ class TestDolphin(unittest.TestCase):
 
   def test_lane_keeping_button(self):
     # it does nothing, and neither does the setting that remembers it on the Atto 3
+    assert isinstance(self.CI.CS, CarState)
     for remembered in (True, False):
       self.CI.CS.lks_enabled = remembered
       for i in range(200):
