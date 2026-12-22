@@ -100,6 +100,13 @@ void ignition_can_hook(const CANPacket_t *msg) {
     }
     prev_counter_psa[msg->bus] = counter;
   }
+
+  // dolphin-record: BYD steering angle. Its steering unit should only be awake while the car is on, so this starts
+  // the recording even if the harness has no working ignition wire. It is an addition to that wire, not a replacement.
+  if (msg_matches(msg, 0x11FU, 0U, 5U)) {
+    ignition_can = true;
+    ignition_can_cnt = 0U;
+  }
 }
 
 #endif  // SAFETY_IGNITION_H
