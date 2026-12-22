@@ -218,6 +218,13 @@ class TestBydDolphinSafety(test_byd.TestBydSafety):
       (0x316, 2): (8, 50),
     }, checks)
 
+  def test_every_low_byte_is_a_dolphin(self):
+    # only the high byte says which car it is
+    for low in range(0x100):
+      self.safety.set_safety_hooks(self.SAFETY_MODEL, DOLPHIN.safety_param | low)
+      setup = self.safety.safety_a.setup
+      self.assertEqual((True, bool(low & BydSafetyFlags.ACC_ON_CAR_BUS), False), (setup.byd_dolphin, setup.byd_acc_on_car_bus, setup.byd_longitudinal))
+
   def test_long_param_is_ignored(self):
     self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | BydSafetyFlags.LONG_CONTROL)
     self.safety.init_tests()
